@@ -11,7 +11,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::MetadataExt,
-        io::{AsHandle, AsRawHandle, BorrowedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
     },
     path::Path,
     ptr,
@@ -20,8 +20,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, MAX_PATH},
     Storage::FileSystem::{
-        GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-        GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
+        GetFileSizeEx, GetVolumeInformationByHandleW, GetVolumeInformationW,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
     },
     System::{
         Ioctl::{
@@ -372,15 +372,16 @@ pub(crate) fn reflink_block(
             .unwrap_or(MAX_REFS_CLUSTER_SIZE);
 
     // Best effort: a source that cannot be flushed is cloned without the flush.
-    let source = SourceMapping::new(from);
-    if let Err(_e) = &source {
-        #[cfg(feature = "tracing")]
-        tracing::warn!(
-            ?_e,
-            "Failed to map the source to flush it before cloning it"
-        );
-    }
-    let source = source.ok().flatten();
+    let source = SourceMapping::new(from)
+        .inspect_err(|_e| {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                ?_e,
+                "Failed to map the source to flush it before cloning it"
+            );
+        })
+        .ok()
+        .flatten();
 
     let mut bytes_copied = 0;
     while bytes_copied < src_length {
@@ -429,14 +430,15 @@ struct SourceMapping {
 
 impl SourceMapping {
     /// `None` for an empty file, which cannot be mapped and has nothing to flush.
-    fn new(file: &File) -> io::Result<Option<Self>> {
-        let file_len = file.metadata()?.len();
+    fn new(file: BorrowedHandle<'_>) -> io::Result<Option<Self>> {
+        let mut file_len = 0;
+        cvt(unsafe { GetFileSizeEx(file.as_raw_handle() as HANDLE, &mut file_len) })?;
         if file_len == 0 {
             return Ok(None);
         }
         Ok(Some(Self {
             mapping: FileMapping::read_only(file)?,
-            file_len,
+            file_len: file_len as u64,
             allocation_granularity: allocation_granularity(),
         }))
     }
@@ -465,26 +467,43 @@ impl SourceMapping {
 
 /// A view must start at a multiple of this.
 fn allocation_granularity() -> u64 {
-    let mut info = SYSTEM_INFO::default();
-    unsafe { GetSystemInfo(&mut info) };
+    let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
+    // SAFETY: GetSystemInfo always fills in the whole struct.
+    let info = unsafe {
+        GetSystemInfo(info.as_mut_ptr());
+        info.assume_init()
+    };
     info.dwAllocationGranularity.into()
 }
 
-/// A read-only file mapping object, closed on drop.
-struct FileMapping(HANDLE);
+/// A read-only file mapping object.
+struct FileMapping(OwnedHandle);
 
 impl FileMapping {
-    fn read_only(file: &File) -> io::Result<Self> {
+    fn read_only(file: BorrowedHandle<'_>) -> io::Result<Self> {
         let handle = unsafe {
-            CreateFileMappingW(file.as_handle(), None, PAGE_READONLY, 0, 0, PCWSTR::null())
-        }?;
-        Ok(Self(handle))
+            CreateFileMappingW(
+                file.as_raw_handle() as HANDLE,
+                ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a new, valid handle that nothing else owns.
+        Ok(Self(unsafe {
+            OwnedHandle::from_raw_handle(handle as RawHandle)
+        }))
     }
 
     fn view(&self, offset: u64, len: usize) -> io::Result<MappedView> {
         let address = unsafe {
             MapViewOfFile(
-                self.0,
+                self.0.as_raw_handle() as HANDLE,
                 FILE_MAP_READ,
                 (offset >> 32) as u32,
                 offset as u32,
@@ -498,15 +517,6 @@ impl FileMapping {
     }
 }
 
-impl Drop for FileMapping {
-    fn drop(&mut self) {
-        if let Err(_e) = unsafe { CloseHandle(self.0) } {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(?_e, "Failed to close the file mapping of the source");
-        }
-    }
-}
-
 /// A mapped view of a file, unmapped on drop.
 struct MappedView {
     address: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -515,14 +525,13 @@ struct MappedView {
 
 impl MappedView {
     fn flush(&self) -> io::Result<()> {
-        unsafe { FlushViewOfFile(self.address.Value, self.len) }?;
-        Ok(())
+        cvt(unsafe { FlushViewOfFile(self.address.Value, self.len) })
     }
 }
 
 impl Drop for MappedView {
     fn drop(&mut self) {
-        if let Err(_e) = unsafe { UnmapViewOfFile(self.address) } {
+        if let Err(_e) = cvt(unsafe { UnmapViewOfFile(self.address) }) {
             #[cfg(feature = "tracing")]
             tracing::warn!(?_e, "Failed to unmap the view of the source");
         }
@@ -670,7 +679,7 @@ mod test {
 
         let empty = dir.path().join("empty");
         std::fs::write(&empty, b"")?;
-        assert!(SourceMapping::new(&File::open(&empty)?)?.is_none());
+        assert!(SourceMapping::new(File::open(&empty)?.as_handle())?.is_none());
 
         // A read-only file opened for reading only can still be flushed.
         let path = dir.path().join("data");
@@ -680,7 +689,7 @@ mod test {
         permissions.set_readonly(true);
         std::fs::set_permissions(&path, permissions)?;
         let file = File::open(&path)?;
-        let source = SourceMapping::new(&file)?.expect("a file with data is mapped");
+        let source = SourceMapping::new(file.as_handle())?.expect("a file with data is mapped");
 
         let len = len as u64;
         source.flush(0, len)?;

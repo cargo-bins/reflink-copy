@@ -8,16 +8,20 @@ use std::{
     fs::File,
     io,
     mem::{self, MaybeUninit},
-    os::windows::{ffi::OsStrExt, fs::MetadataExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::MetadataExt,
+        io::{AsHandle, AsRawHandle, BorrowedHandle},
+    },
     path::Path,
+    ptr,
 };
 
-use windows::core::PCWSTR;
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, MAX_PATH},
+use windows_sys::Win32::{
+    Foundation::{HANDLE, MAX_PATH},
     Storage::FileSystem::{
         GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-        GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAGS_AND_ATTRIBUTES,
+        GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
     },
     System::{
         Ioctl::{
@@ -36,17 +40,43 @@ use windows::Win32::{
     },
 };
 
-pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
-    // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
-    let src = File::open(from)?;
+/// Converts the `BOOL` returned by win32 functions into `io::Result`.
+fn cvt(ret: i32) -> io::Result<()> {
+    if ret == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
 
+pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
+    reflink_file_to_path(&File::open(from)?, to)
+}
+
+pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {
+    let dest = AutoRemovedFile::create_new(to)?;
+    reflink_file(from, dest.as_inner_file())?;
+
+    dest.persist_with_same_permission_as(from)
+}
+
+#[cfg(feature = "cap-std")]
+pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
+    let dest = AutoRemovedFile::create_new_in(dir, to)?;
+    reflink_file(from, dest.as_inner_file())?;
+
+    dest.persist_with_same_permission_as(from)
+}
+
+/// Reflink the whole content of `src` into `dest`.
+///
+/// `dest` must be opened for writing, and is truncated / extended to the
+/// length of `src`.
+pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
+    // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
     let src_metadata = src.metadata()?;
     let src_file_size = src_metadata.file_size();
-    let src_is_sparse =
-        (FILE_FLAGS_AND_ATTRIBUTES(src_metadata.file_attributes()) & FILE_ATTRIBUTE_SPARSE_FILE).0
-            != 0;
-
-    let dest = AutoRemovedFile::create_new(to)?;
+    let src_is_sparse = (src_metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0;
 
     // Set the destination to be sparse while we clone.
     // Important to avoid allocating zero-backed real storage when cloning
@@ -84,7 +114,7 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     // Later on, we round up the bytes to copy in order to end at a cluster boundary.
     // This might very well result in us cloning past the file end.
     // Let's hope windows api sanitizes this, because otherwise a clean implementation is not really possible.
-    dest.as_inner_file().set_len(src_file_size)?;
+    dest.set_len(src_file_size)?;
 
     // We must end at a cluster boundary
     let total_copy_len: i64 = {
@@ -102,9 +132,9 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
         None
     };
     reflink_block(
-        &src,
+        src.as_handle(),
         0,
-        dest.as_inner_file(),
+        dest.as_handle(),
         0,
         total_copy_len as u64,
         cluster_size,
@@ -113,7 +143,7 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
         dest.unset_sparse()?;
     }
 
-    dest.persist(src_metadata.permissions())
+    Ok(())
 }
 
 /// Additional functionality for windows files, needed for reflink
@@ -127,113 +157,67 @@ trait FileExt {
     ) -> io::Result<()>;
     fn is_block_cloning_supported(&self) -> io::Result<bool>;
 
-    fn as_handle(&self) -> HANDLE;
+    fn as_win32_handle(&self) -> HANDLE;
 }
 
 impl FileExt for File {
     fn set_sparse(&self) -> io::Result<()> {
-        let mut bytes_returned = 0u32;
-        unsafe {
-            DeviceIoControl(
-                self.as_handle(),
-                FSCTL_SET_SPARSE,
-                None,
-                0,
-                None,
-                0,
-                Some(&mut bytes_returned as *mut _),
-                None,
-            )
-        }?;
-
-        Ok(())
+        // SAFETY: FSCTL_SET_SPARSE optionally takes a FILE_SET_SPARSE_BUFFER
+        // and has no output.
+        unsafe { device_io_control(self.as_handle(), FSCTL_SET_SPARSE, &()) }
     }
 
     fn unset_sparse(&self) -> io::Result<()> {
-        let mut bytes_returned = 0u32;
-        let mut sparse_flag: u32 = 0;
-
-        unsafe {
-            DeviceIoControl(
-                self.as_handle(),
-                FSCTL_SET_SPARSE,
-                Some(&mut sparse_flag as *mut _ as *mut c_void),
-                mem::size_of::<u32>() as u32,
-                None,
-                0,
-                Some(&mut bytes_returned as *mut _),
-                None,
-            )
-        }?;
-
-        Ok(())
+        let sparse_flag: u32 = 0;
+        // SAFETY: FSCTL_SET_SPARSE reads `SetSparse: BOOLEAN` from the first
+        // byte of the input and has no output.
+        unsafe { device_io_control(self.as_handle(), FSCTL_SET_SPARSE, &sparse_flag) }
     }
 
     fn get_integrity_information(&self) -> io::Result<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER> {
-        let mut bytes_returned = 0u32;
-        let mut integrity_info: MaybeUninit<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER> =
-            MaybeUninit::uninit();
-
-        unsafe {
-            DeviceIoControl(
-                self.as_handle(),
-                FSCTL_GET_INTEGRITY_INFORMATION,
-                None,
-                0,
-                Some(integrity_info.as_mut_ptr() as *mut c_void),
-                mem::size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>()
-                    .try_into()
-                    .unwrap(),
-                Some(&mut bytes_returned as *mut _),
-                None,
-            )?;
-
-            Ok(integrity_info.assume_init())
-        }
+        // SAFETY: FSCTL_GET_INTEGRITY_INFORMATION has no input and writes a
+        // FSCTL_GET_INTEGRITY_INFORMATION_BUFFER.
+        unsafe { device_io_control(self.as_handle(), FSCTL_GET_INTEGRITY_INFORMATION, &()) }
     }
 
     fn set_integrity_information(
         &self,
         integrity_info: &mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
     ) -> io::Result<()> {
+        // SAFETY: FSCTL_SET_INTEGRITY_INFORMATION reads a
+        // FSCTL_SET_INTEGRITY_INFORMATION_BUFFER and has no output.
         unsafe {
-            DeviceIoControl(
+            device_io_control(
                 self.as_handle(),
                 FSCTL_SET_INTEGRITY_INFORMATION,
-                Some(integrity_info as *mut _ as *mut c_void),
-                mem::size_of::<FSCTL_SET_INTEGRITY_INFORMATION_BUFFER>()
-                    .try_into()
-                    .unwrap(),
-                None,
-                0,
-                None,
-                None,
+                integrity_info,
             )
-        }?;
-        Ok(())
+        }
     }
 
     fn is_block_cloning_supported(&self) -> io::Result<bool> {
         let mut flags = 0u32;
-        unsafe {
+        cvt(unsafe {
             GetVolumeInformationByHandleW(
-                self.as_handle(),
-                None,
-                None,
-                None,
-                Some(&mut flags as *mut _),
-                None,
+                self.as_win32_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut flags,
+                ptr::null_mut(),
+                0,
             )
-        }?;
+        })?;
         Ok((flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0)
     }
 
-    fn as_handle(&self) -> HANDLE {
-        HANDLE(self.as_raw_handle())
+    fn as_win32_handle(&self) -> HANDLE {
+        self.as_raw_handle() as HANDLE
     }
 }
 
-impl FileExt for AutoRemovedFile {
+impl FileExt for AutoRemovedFile<'_> {
     fn set_sparse(&self) -> io::Result<()> {
         self.as_inner_file().set_sparse()
     }
@@ -258,8 +242,8 @@ impl FileExt for AutoRemovedFile {
         self.as_inner_file().is_block_cloning_supported()
     }
 
-    fn as_handle(&self) -> HANDLE {
-        self.as_inner_file().as_handle()
+    fn as_win32_handle(&self) -> HANDLE {
+        self.as_inner_file().as_win32_handle()
     }
 }
 
@@ -312,7 +296,13 @@ fn get_volume_path(path: impl AsRef<Path>) -> io::Result<Vec<u16>> {
         .collect();
     let mut volume_name_buffer = vec![0u16; MAX_PATH as usize];
 
-    unsafe { GetVolumePathNameW(PCWSTR(path_wide.as_ptr()), volume_name_buffer.as_mut()) }?;
+    cvt(unsafe {
+        GetVolumePathNameW(
+            path_wide.as_ptr(),
+            volume_name_buffer.as_mut_ptr(),
+            volume_name_buffer.len() as u32,
+        )
+    })?;
 
     if let Some(pos) = volume_name_buffer.iter().position(|&c| c == 0) {
         volume_name_buffer.truncate(pos);
@@ -327,9 +317,13 @@ fn get_volume_path(path: impl AsRef<Path>) -> io::Result<Vec<u16>> {
 /// mount point (drive letter, volume GUID path, or mounted folder).
 fn get_volume_guid_path(volume_path_w: &[u16]) -> io::Result<Vec<u16>> {
     let mut volume_guid_path = vec![0u16; 50usize];
-    unsafe {
-        GetVolumeNameForVolumeMountPointW(PCWSTR(volume_path_w.as_ptr()), volume_guid_path.as_mut())
-    }?;
+    cvt(unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            volume_path_w.as_ptr(),
+            volume_guid_path.as_mut_ptr(),
+            volume_guid_path.len() as u32,
+        )
+    })?;
 
     if let Some(pos) = volume_guid_path.iter().position(|&c| c == 0) {
         volume_guid_path.truncate(pos);
@@ -344,24 +338,26 @@ fn get_volume_guid_path(volume_path_w: &[u16]) -> io::Result<Vec<u16>> {
 fn get_volume_flags(volume_path_w: &[u16]) -> io::Result<u32> {
     let mut file_system_flags = 0u32;
 
-    unsafe {
+    cvt(unsafe {
         GetVolumeInformationW(
-            PCWSTR(volume_path_w.as_ptr()),
-            None,
-            None,
-            None,
-            Some(&mut file_system_flags as *mut _),
-            None,
+            volume_path_w.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut file_system_flags,
+            ptr::null_mut(),
+            0,
         )
-    }?;
+    })?;
 
     Ok(file_system_flags)
 }
 
 pub(crate) fn reflink_block(
-    from: &File,
+    from: BorrowedHandle<'_>,
     from_offset: u64,
-    to: &File,
+    to: BorrowedHandle<'_>,
     to_offset: u64,
     src_length: u64,
     cluster_size: Option<NonZeroU64>,
@@ -534,33 +530,81 @@ impl Drop for MappedView {
 }
 
 fn duplicate_extent_to_file(
-    from: &File,
+    from: BorrowedHandle<'_>,
     from_offset: u64,
-    to: &File,
+    to: BorrowedHandle<'_>,
     to_offset: u64,
     src_length: u64,
 ) -> io::Result<()> {
-    let mut dup_extent = DUPLICATE_EXTENTS_DATA {
-        FileHandle: from.as_handle(),
+    let dup_extent = DUPLICATE_EXTENTS_DATA {
+        FileHandle: from.as_raw_handle() as HANDLE,
         SourceFileOffset: from_offset as i64,
         TargetFileOffset: to_offset as i64,
         ByteCount: src_length as i64,
     };
 
+    // SAFETY: FSCTL_DUPLICATE_EXTENTS_TO_FILE reads a DUPLICATE_EXTENTS_DATA
+    // (whose `FileHandle` is borrowed from `from`) and has no output.
+    unsafe { device_io_control(to, FSCTL_DUPLICATE_EXTENTS_TO_FILE, &dup_extent) }
+}
+
+/// Synchronous [DeviceIoControl] with a typed input and output buffer.
+///
+/// Returns an error if the call fails or if it did not write a whole `O`.
+///
+/// # Safety
+///
+/// `code` must be a control code that reads at most an `I` from its input
+/// buffer, writes at most an `O` to its output buffer (`()` for "no buffer"),
+/// does not dereference any pointer stored in them, and for which every
+/// fully written `O` is valid.
+///
+/// [DeviceIoControl]: https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-deviceiocontrol
+unsafe fn device_io_control<I, O>(
+    handle: BorrowedHandle<'_>,
+    code: u32,
+    input: &I,
+) -> io::Result<O> {
+    fn buf_len<T>() -> u32 {
+        mem::size_of::<T>().try_into().unwrap()
+    }
+    fn buf_ptr<T>(ptr: *mut T) -> *mut c_void {
+        if mem::size_of::<T>() == 0 {
+            ptr::null_mut()
+        } else {
+            ptr.cast()
+        }
+    }
+
+    let mut output = MaybeUninit::<O>::uninit();
+    // lpBytesReturned must not be null when lpOverlapped is null.
     let mut bytes_returned = 0u32;
-    unsafe {
+
+    // SAFETY: both buffers are valid for their sizes and `handle` is a live
+    // handle; the caller guarantees `code` matches `I` and `O`.
+    cvt(unsafe {
         DeviceIoControl(
-            to.as_handle(),
-            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-            Some(&mut dup_extent as *mut _ as *mut c_void),
-            size_of::<DUPLICATE_EXTENTS_DATA>().try_into().unwrap(),
-            None,
-            0,
-            Some(&mut bytes_returned as *mut _),
-            None,
+            handle.as_raw_handle() as HANDLE,
+            code,
+            buf_ptr(input as *const I as *mut I),
+            buf_len::<I>(),
+            buf_ptr(output.as_mut_ptr()),
+            buf_len::<O>(),
+            &mut bytes_returned,
+            ptr::null_mut(),
         )
-    }?;
-    Ok(())
+    })?;
+
+    if bytes_returned != buf_len::<O>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DeviceIoControl returned a truncated output buffer",
+        ));
+    }
+
+    // SAFETY: the call succeeded and wrote all `size_of::<O>()` bytes, which
+    // the caller guarantees forms a valid `O`.
+    Ok(unsafe { output.assume_init() })
 }
 
 #[cfg(test)]

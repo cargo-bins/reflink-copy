@@ -30,7 +30,7 @@ cap-std = { version = "4.0.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Use a wider range to avoid duplication of windows-sys in downstream crates
-windows-sys = { version = ">=0.59.0, <0.102.0", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_SystemServices"] }
+windows-sys = { version = ">=0.59.0, <0.102.0", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_SystemServices"] }
 
 [features]
 tracing = ["dep:tracing", "dep:tracing-attributes"]

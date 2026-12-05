@@ -11,7 +11,7 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::MetadataExt,
-        io::{AsHandle, AsRawHandle, BorrowedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
     },
     path::Path,
     ptr,
@@ -20,8 +20,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, MAX_PATH},
     Storage::FileSystem::{
-        GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-        GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
+        GetFileSizeEx, GetVolumeInformationByHandleW, GetVolumeInformationW,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
     },
     System::{
         Ioctl::{
@@ -30,6 +30,11 @@ use windows_sys::Win32::{
             FSCTL_SET_INTEGRITY_INFORMATION, FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
             FSCTL_SET_SPARSE,
         },
+        Memory::{
+            CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ,
+            MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+        },
+        SystemInformation::{GetSystemInfo, SYSTEM_INFO},
         SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING,
         IO::DeviceIoControl,
     },
@@ -366,6 +371,12 @@ pub(crate) fn reflink_block(
             .map(NonZeroU64::get)
             .unwrap_or(MAX_REFS_CLUSTER_SIZE);
 
+    // Best effort: a source that cannot be flushed is cloned without the flush.
+    if let Err(_e) = flush_source(from, from_offset, src_length) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(?_e, "Failed to flush the source before cloning it");
+    }
+
     let mut bytes_copied = 0;
     while bytes_copied < src_length {
         let bytes_to_copy = max_io_size.min(src_length - bytes_copied);
@@ -386,6 +397,113 @@ pub(crate) fn reflink_block(
     }
 
     Ok(())
+}
+
+/// Writes the cached data of `file` in `offset..offset + len` to disk.
+///
+/// ReFS can report success for `FSCTL_DUPLICATE_EXTENTS_TO_FILE` and still give
+/// the target zeros where the source has cached data that is not on disk yet.
+/// This happens when other threads or processes clone the same source at the
+/// same time, for example right after the source was written.
+/// See <https://github.com/microsoft/CopyOnWrite/issues/12>.
+///
+/// `FlushFileBuffers` needs a handle with write access. Flushing a read-only view
+/// of the file needs only read access, which the clone needs anyway.
+fn flush_source(file: BorrowedHandle<'_>, offset: u64, len: u64) -> io::Result<()> {
+    // Bounds the address space a view takes, which matters for 32-bit processes.
+    // A multiple of the allocation granularity, so every view starts on one.
+    const MAX_VIEW_LEN: u64 = 64 * 1024 * 1024;
+
+    let mut file_len = 0;
+    cvt(unsafe { GetFileSizeEx(file.as_raw_handle() as HANDLE, &mut file_len) })?;
+    // A view cannot extend past the end of the file, and the range to clone often does.
+    // This also skips empty files, which cannot be mapped.
+    let end = offset.saturating_add(len).min(file_len as u64);
+    if end <= offset {
+        return Ok(());
+    }
+
+    let mapping = FileMapping::read_only(file)?;
+    let mut view_start = offset - offset % allocation_granularity();
+    while view_start < end {
+        let view_len = (end - view_start).min(MAX_VIEW_LEN);
+        mapping.view(view_start, view_len as usize)?.flush()?;
+        view_start += view_len;
+    }
+    Ok(())
+}
+
+/// A view must start at a multiple of this.
+fn allocation_granularity() -> u64 {
+    let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
+    // SAFETY: GetSystemInfo always fills in the whole struct.
+    let info = unsafe {
+        GetSystemInfo(info.as_mut_ptr());
+        info.assume_init()
+    };
+    info.dwAllocationGranularity.into()
+}
+
+/// A read-only file mapping object.
+struct FileMapping(OwnedHandle);
+
+impl FileMapping {
+    fn read_only(file: BorrowedHandle<'_>) -> io::Result<Self> {
+        let handle = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle() as HANDLE,
+                ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a new, valid handle that nothing else owns.
+        Ok(Self(unsafe {
+            OwnedHandle::from_raw_handle(handle as RawHandle)
+        }))
+    }
+
+    fn view(&self, offset: u64, len: usize) -> io::Result<MappedView> {
+        let address = unsafe {
+            MapViewOfFile(
+                self.0.as_raw_handle() as HANDLE,
+                FILE_MAP_READ,
+                (offset >> 32) as u32,
+                offset as u32,
+                len,
+            )
+        };
+        if address.Value.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(MappedView { address, len })
+    }
+}
+
+/// A mapped view of a file, unmapped on drop.
+struct MappedView {
+    address: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+impl MappedView {
+    fn flush(&self) -> io::Result<()> {
+        cvt(unsafe { FlushViewOfFile(self.address.Value, self.len) })
+    }
+}
+
+impl Drop for MappedView {
+    fn drop(&mut self) {
+        if let Err(_e) = cvt(unsafe { UnmapViewOfFile(self.address) }) {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(?_e, "Failed to unmap the view of the source");
+        }
+    }
 }
 
 fn duplicate_extent_to_file(
@@ -520,6 +638,35 @@ mod test {
         let volume_path = get_volume_path(".")?;
         let volume_flags = get_volume_flags(&volume_path)?;
         assert!(volume_flags > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_flush_source() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"")?;
+        flush_source(File::open(&empty)?.as_handle(), 0, 4096)?;
+
+        // A read-only file opened for reading only can still be flushed.
+        let path = dir.path().join("data");
+        let len = 1024 * 1024 + 1;
+        std::fs::write(&path, vec![1u8; len])?;
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions)?;
+        let file = File::open(&path)?;
+        let file = file.as_handle();
+
+        let len = len as u64;
+        flush_source(file, 0, len)?;
+        // Not on an allocation granularity boundary.
+        flush_source(file, 100_000, 200_000)?;
+        // Ends past the end of the file, as a range rounded up to the cluster size does.
+        flush_source(file, 1024 * 1024, 64 * 1024)?;
+        // Starts past the end of the file.
+        flush_source(file, 2 * len, 4096)?;
         Ok(())
     }
 }

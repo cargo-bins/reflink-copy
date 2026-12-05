@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.34](https://github.com/cargo-bins/reflink-copy/compare/v0.1.33...v0.1.34) - 2026-12-05
+
+### Fixed
+
+- Flush the source before cloning on Windows ([#258](https://github.com/cargo-bins/reflink-copy/pull/258))
+
+### Other
+
+- Bump windows-sys from 0.61.1 to 0.101.0 ([#256](https://github.com/cargo-bins/reflink-copy/pull/256))
+
 ## [0.1.33](https://github.com/cargo-bins/reflink-copy/compare/v0.1.32...v0.1.33) - 2026-11-14
 
 ### Other

@@ -372,16 +372,10 @@ pub(crate) fn reflink_block(
             .unwrap_or(MAX_REFS_CLUSTER_SIZE);
 
     // Best effort: a source that cannot be flushed is cloned without the flush.
-    let source = SourceMapping::new(from)
-        .inspect_err(|_e| {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                ?_e,
-                "Failed to map the source to flush it before cloning it"
-            );
-        })
-        .ok()
-        .flatten();
+    if let Err(_e) = flush_source(from, from_offset, src_length) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(?_e, "Failed to flush the source before cloning it");
+    }
 
     let mut bytes_copied = 0;
     while bytes_copied < src_length {
@@ -389,13 +383,6 @@ pub(crate) fn reflink_block(
         if let Some(cluster_size) = cluster_size {
             debug_assert_eq!(bytes_to_copy % cluster_size, 0);
             debug_assert_eq!(bytes_copied % cluster_size, 0);
-        }
-
-        if let Some(source) = &source {
-            if let Err(_e) = source.flush(from_offset + bytes_copied, bytes_to_copy) {
-                #[cfg(feature = "tracing")]
-                tracing::warn!(?_e, "Failed to flush the source range before cloning it");
-            }
         }
 
         duplicate_extent_to_file(
@@ -412,7 +399,7 @@ pub(crate) fn reflink_block(
     Ok(())
 }
 
-/// A read-only mapping of a clone source, used to write its cached data to disk.
+/// Writes the cached data of `file` in `offset..offset + len` to disk.
 ///
 /// ReFS can report success for `FSCTL_DUPLICATE_EXTENTS_TO_FILE` and still give
 /// the target zeros where the source has cached data that is not on disk yet.
@@ -422,47 +409,28 @@ pub(crate) fn reflink_block(
 ///
 /// `FlushFileBuffers` needs a handle with write access. Flushing a read-only view
 /// of the file needs only read access, which the clone needs anyway.
-struct SourceMapping {
-    mapping: FileMapping,
-    file_len: u64,
-    allocation_granularity: u64,
-}
+fn flush_source(file: BorrowedHandle<'_>, offset: u64, len: u64) -> io::Result<()> {
+    // Bounds the address space a view takes, which matters for 32-bit processes.
+    // A multiple of the allocation granularity, so every view starts on one.
+    const MAX_VIEW_LEN: u64 = 64 * 1024 * 1024;
 
-impl SourceMapping {
-    /// `None` for an empty file, which cannot be mapped and has nothing to flush.
-    fn new(file: BorrowedHandle<'_>) -> io::Result<Option<Self>> {
-        let mut file_len = 0;
-        cvt(unsafe { GetFileSizeEx(file.as_raw_handle() as HANDLE, &mut file_len) })?;
-        if file_len == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            mapping: FileMapping::read_only(file)?,
-            file_len: file_len as u64,
-            allocation_granularity: allocation_granularity(),
-        }))
+    let mut file_len = 0;
+    cvt(unsafe { GetFileSizeEx(file.as_raw_handle() as HANDLE, &mut file_len) })?;
+    // A view cannot extend past the end of the file, and the range to clone often does.
+    // This also skips empty files, which cannot be mapped.
+    let end = offset.saturating_add(len).min(file_len as u64);
+    if end <= offset {
+        return Ok(());
     }
 
-    /// Writes the cached data in `offset..offset + len` to disk.
-    fn flush(&self, offset: u64, len: u64) -> io::Result<()> {
-        // Bounds the address space a view takes, which matters for 32-bit processes.
-        // A multiple of the allocation granularity, so every view starts on one.
-        const MAX_VIEW_LEN: u64 = 64 * 1024 * 1024;
-
-        // A view cannot extend past the end of the file, and the range to clone often does.
-        let end = offset.saturating_add(len).min(self.file_len);
-        if end <= offset {
-            return Ok(());
-        }
-
-        let mut view_start = offset - offset % self.allocation_granularity;
-        while view_start < end {
-            let view_len = (end - view_start).min(MAX_VIEW_LEN);
-            self.mapping.view(view_start, view_len as usize)?.flush()?;
-            view_start += view_len;
-        }
-        Ok(())
+    let mapping = FileMapping::read_only(file)?;
+    let mut view_start = offset - offset % allocation_granularity();
+    while view_start < end {
+        let view_len = (end - view_start).min(MAX_VIEW_LEN);
+        mapping.view(view_start, view_len as usize)?.flush()?;
+        view_start += view_len;
     }
+    Ok(())
 }
 
 /// A view must start at a multiple of this.
@@ -674,12 +642,12 @@ mod test {
     }
 
     #[test]
-    fn test_source_mapping_flush() -> io::Result<()> {
+    fn test_flush_source() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
 
         let empty = dir.path().join("empty");
         std::fs::write(&empty, b"")?;
-        assert!(SourceMapping::new(File::open(&empty)?.as_handle())?.is_none());
+        flush_source(File::open(&empty)?.as_handle(), 0, 4096)?;
 
         // A read-only file opened for reading only can still be flushed.
         let path = dir.path().join("data");
@@ -689,16 +657,16 @@ mod test {
         permissions.set_readonly(true);
         std::fs::set_permissions(&path, permissions)?;
         let file = File::open(&path)?;
-        let source = SourceMapping::new(file.as_handle())?.expect("a file with data is mapped");
+        let file = file.as_handle();
 
         let len = len as u64;
-        source.flush(0, len)?;
+        flush_source(file, 0, len)?;
         // Not on an allocation granularity boundary.
-        source.flush(100_000, 200_000)?;
+        flush_source(file, 100_000, 200_000)?;
         // Ends past the end of the file, as a range rounded up to the cluster size does.
-        source.flush(1024 * 1024, 64 * 1024)?;
+        flush_source(file, 1024 * 1024, 64 * 1024)?;
         // Starts past the end of the file.
-        source.flush(2 * len, 4096)?;
+        flush_source(file, 2 * len, 4096)?;
         Ok(())
     }
 }

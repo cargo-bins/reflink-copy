@@ -75,7 +75,12 @@ jobs:
         RUST_BACKTRACE: 1
 
   test-windows-refs:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The ReFS race of microsoft/CopyOnWrite#12 only reproduces on windows-2022.
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
 
     steps:
     - uses: actions/checkout@v7

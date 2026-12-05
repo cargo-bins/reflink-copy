@@ -49,7 +49,7 @@ use std::num::NonZeroU64;
 /// - If the file size is not aligned to the cluster size, the reflink operation should still
 ///   be aligned by the cluster size. For example, to reflink the whole file with size of 7000 bytes
 ///   and a cluster size of 4096 bytes, `src_length` should be 8192 bytes.
-/// - Before each clone, the cached data of the source range is written to disk through a read-only
+/// - Before cloning, the cached data of the source range is written to disk through a read-only
 ///   view of the file. Without this, ReFS can give the destination zeros for data that is not on
 ///   disk yet, most often when other threads clone the same source at the same time
 ///   ([details](https://github.com/microsoft/CopyOnWrite/issues/12)). If the flush fails, the

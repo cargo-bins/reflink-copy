@@ -91,8 +91,8 @@ impl<'a> AutoRemovedFile<'a> {
     }
 }
 
-/// The mode to create a file with, so that nobody who can't read the source can
-/// open the file before [`AutoRemovedFile::persist`] is called.
+/// The mode to create a file with, so that it is never more accessible than after
+/// [`AutoRemovedFile::persist`].
 #[cfg(unix)]
 fn create_mode(permissions: &Permissions) -> u32 {
     permissions.mode() & 0o777

@@ -90,7 +90,13 @@ impl<'a> AutoRemovedFile<'a> {
     ///
     /// Unlike a plain [`fs::copy`] this does not overwrite any other file, since the path is
     /// already taken by this one.
+    ///
+    /// Only for files from [`AutoRemovedFile::create_new`], [`fs::copy`] can't be bounded by a
+    /// `Dir`.
     pub fn persist_copy_of(mut self, from: &Path) -> io::Result<u64> {
+        #[cfg(all(feature = "cap-std", any(unix, windows)))]
+        debug_assert!(self.dir.is_none());
+
         // Close it first, an opened file may not be writable by others on windows.
         self.inner = None;
         fs::copy(from, self.path).inspect_err(|_| self.remove())
@@ -130,11 +136,13 @@ pub(super) fn log_fallback(_err: &io::Error) {
     tracing::debug!(?_err, "Failed to reflink, fallback to copy");
 }
 
-/// The mode to create a file with, so that it is never more accessible than after
+/// The mode to create a file with, so that others never have more access to it than after
 /// [`AutoRemovedFile::persist`].
+///
+/// The owner can always write to it, since [`AutoRemovedFile::persist_copy_of`] opens it again.
 #[cfg(unix)]
 fn create_mode(permissions: &Permissions) -> u32 {
-    permissions.mode() & 0o777
+    permissions.mode() & 0o777 | 0o200
 }
 
 #[cfg(unix)]
@@ -181,6 +189,20 @@ mod test {
             assert_eq!(mode(&path), 0o600);
             dest.persist()
         });
+    }
+
+    /// Only fails without the write permission of the owner if not run as root.
+    #[test]
+    fn copy_to_new_from_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dest = dir.path().join("dest");
+        fs::write(&src, b"content").unwrap();
+        fs::set_permissions(&src, Permissions::from_mode(0o444)).unwrap();
+
+        assert_eq!(copy_to_new(&src, &dest).unwrap(), 7);
+        assert_eq!(fs::read(&dest).unwrap(), b"content");
+        assert_eq!(mode(&dest), 0o444);
     }
 
     #[cfg(feature = "cap-std")]

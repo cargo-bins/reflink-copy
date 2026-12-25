@@ -70,6 +70,9 @@ use std::path::Path;
 /// the file (`FlushViewOfFile`). Without this, ReFS can give the target zeros where the source has
 /// cached data that is not on disk yet ([details](https://github.com/microsoft/CopyOnWrite/issues/12)).
 ///
+/// ReFS only clones between files with the same integrity setting, so `to` gets the setting of
+/// `from` instead of inheriting the one of its directory.
+///
 /// Supports ReFS on Windows Server and Windows Dev Drives.
 /// [More Information on Dev Drives](https://learn.microsoft.com/en-US/windows/dev-drive/#how-does-dev-drive-work)
 ///
@@ -142,6 +145,9 @@ fn is_file(file: &fs::File) -> bool {
 /// ## Windows
 ///
 /// Uses ioctl `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, with the same restrictions as [`reflink`].
+///
+/// ReFS only clones between files with the same integrity setting. `to` is given the setting of
+/// `from`, which only works if `to` is opened for both reading and writing.
 ///
 /// ## Other platforms
 ///
@@ -243,6 +249,10 @@ pub fn reflink_file_to_dir(
 /// individually. This method does not provide a fallback for directories, so the fallback will also
 /// fail if reflinking failed. Macos supports reflinking symlinks, which is supported by the
 /// fallback.
+///
+/// ## Windows
+///
+/// A reflinked file gets the integrity setting of `from`, see [`reflink`].
 #[inline(always)]
 pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<Option<u64>> {
     #[cfg_attr(

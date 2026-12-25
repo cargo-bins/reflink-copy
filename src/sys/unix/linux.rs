@@ -61,7 +61,7 @@ pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {
     let dest = AutoRemovedFile::create_new(to)?;
     ffi::ficlone(&dest, from)?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&from.metadata()?)
 }
 
 #[cfg(feature = "cap-std")]
@@ -70,7 +70,7 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
     let dest = AutoRemovedFile::create_new_in(dir, to)?;
     ffi::ficlone(&dest, from)?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&from.metadata()?)
 }
 
 /// [`reflink_file`] for an empty `to`, which never has to be truncated.

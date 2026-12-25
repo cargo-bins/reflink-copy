@@ -2,15 +2,11 @@
 //! platforms.
 
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Seek},
     path::Path,
 };
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-use super::reflink_file as reflink_to_new_file;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use super::unix::reflink_to_new_file;
 use super::{
     reflink_file, reflink_file_to_path,
     utility::{AutoRemovedFile, is_same_file, log_fallback},
@@ -21,7 +17,7 @@ pub fn reflink_file_or_copy(from: &File, mut to: &File) -> io::Result<ReflinkOut
     let Err(err) = reflink_file(from, to) else {
         return Ok(ReflinkOutcome::Reflinked);
     };
-    check_can_copy(from, err)?;
+    check_can_copy(&from.metadata()?, err)?;
 
     if is_same_file(from, to)? {
         return Err(io::Error::new(
@@ -78,15 +74,21 @@ pub fn reflink_file_to_dir_or_copy(
 /// Fill the new file `dest` with the content of `from`, and keep it.
 fn fill(dest: AutoRemovedFile<'_>, from: &File) -> io::Result<ReflinkOutcome> {
     let to = dest.as_inner_file();
-    let outcome = match reflink_to_new_file(from, to) {
+    let metadata = from.metadata()?;
+    let res = cfg_select! {
+        any(target_os = "linux", target_os = "android") => super::unix::reflink_to_new_file(from, to),
+        windows => super::windows_impl::reflink_file_with_metadata(from, &metadata, to),
+        _ => reflink_file(from, to),
+    };
+    let outcome = match res {
         Ok(()) => ReflinkOutcome::Reflinked,
         Err(err) => {
-            check_can_copy(from, err)?;
+            check_can_copy(&metadata, err)?;
             ReflinkOutcome::Copied(copy(from, to)?)
         }
     };
 
-    dest.persist_with_same_permission_as(from)?;
+    dest.persist_with_same_permission_as(&metadata)?;
     Ok(outcome)
 }
 
@@ -94,7 +96,7 @@ fn fill(dest: AutoRemovedFile<'_>, from: &File) -> io::Result<ReflinkOutcome> {
 ///
 /// Otherwise a copy may still work, whatever `err` is: restricted systems such
 /// as containers and Android can return e.g. EPERM or EACCES for the ioctl.
-fn check_can_copy(from: &File, err: io::Error) -> io::Result<()> {
+fn check_can_copy(from: &Metadata, err: io::Error) -> io::Result<()> {
     // Something is wrong with the disk or the kernel, and a copy could hide that
     // by silently writing bad data, see <https://bugs.gnu.org/60489>.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -103,7 +105,7 @@ fn check_can_copy(from: &File, err: io::Error) -> io::Result<()> {
     }
 
     // E.g. a directory, or a device which could be read forever.
-    if !from.metadata()?.is_file() {
+    if !from.is_file() {
         return Err(err);
     }
 

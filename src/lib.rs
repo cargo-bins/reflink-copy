@@ -104,7 +104,7 @@ fn is_file(file: &fs::File) -> bool {
 ///
 /// Unlike [`reflink`], `to` already exists: its content is replaced, so it must be opened for
 /// writing. Its permissions are left untouched, and if the operation fails its content is
-/// unspecified. If both are the same file, it fails and the content is kept.
+/// unspecified. If both are the same file, its content is kept.
 ///
 /// `from` must not be modified at the same time, otherwise the content of `to` is unspecified.
 ///

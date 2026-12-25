@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::{
     convert::TryInto,
     ffi::c_void,
-    fs::File,
+    fs::{File, Metadata},
     io,
     mem::{self, MaybeUninit},
     os::windows::{
@@ -88,10 +88,13 @@ pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io
 pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
     // `dest` is not touched if this fails.
     check_volumes(src, dest)?;
+    let dest_is_sparse = dest.metadata().is_ok_and(|m| is_sparse(&m));
 
     clone_file(src, dest).inspect_err(|_| {
-        // Best effort: don't leave `dest` sparse.
-        let _ = dest.unset_sparse();
+        // Best effort: don't leave `dest` sparse if it was not.
+        if !dest_is_sparse {
+            let _ = dest.unset_sparse();
+        }
     })
 }
 
@@ -138,7 +141,7 @@ fn clone_file(src: &File, dest: &File) -> io::Result<()> {
     // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
     let src_metadata = src.metadata()?;
     let src_file_size = src_metadata.file_size();
-    let src_is_sparse = (src_metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0;
+    let src_is_sparse = is_sparse(&src_metadata);
 
     // Set the destination to be sparse while we clone.
     // Important to avoid allocating zero-backed real storage when cloning
@@ -196,6 +199,10 @@ fn clone_file(src: &File, dest: &File) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn is_sparse(metadata: &Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0
 }
 
 /// Additional functionality for windows files, needed for reflink

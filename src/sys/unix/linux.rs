@@ -57,8 +57,8 @@ pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
     // containers and Android can return e.g. EPERM or EACCES for the ioctl.
     let copied = match ffi::ficlone(&dest, from) {
         Ok(()) => None,
-        // The data of `from` or `to` is damaged. A copy could hide that, see
-        // <https://bugs.gnu.org/60489>.
+        // Something is wrong with the disk or the kernel, and a copy could hide
+        // that by silently writing bad data, see <https://bugs.gnu.org/60489>.
         Err(err) if err.raw_os_error() == Some(libc::EIO) => return Err(err),
         // E.g. a directory, or a device which could be read forever.
         Err(err) if !crate::is_file(from) => return Err(err),
@@ -88,6 +88,7 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    // `to` first: if both are the same file and it grows meanwhile, it is not cut.
     let to_len = to.metadata()?.len();
     let from_len = from.metadata()?.len();
 

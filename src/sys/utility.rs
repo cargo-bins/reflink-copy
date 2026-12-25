@@ -132,6 +132,8 @@ impl AutoRemovedFile<'_> {
 
 /// [`copy`] into a new file: fails if `to` exists.
 pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<u64> {
+    // Fail before creating `to` if `from` doesn't exist: both may be the same path.
+    File::open(from)?;
     AutoRemovedFile::create_new(to)?.persist_copy_of(from)
 }
 

@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 /// If you need to clone an entire file, consider using the [`reflink`] or [`reflink_or_copy`]
 /// functions instead.
 ///
-/// > Note: Currently the function works only for windows and linux platforms. It returns `Err` for
+/// > Note: Currently the function works only for windows, linux and android. It returns `Err` for
 ///   any other platform.
 ///
 /// # General restrictions

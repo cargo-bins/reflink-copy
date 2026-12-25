@@ -24,13 +24,7 @@ fn data() -> Vec<u8> {
     (0..DATA_LEN).map(|i| (i % 251) as u8).collect()
 }
 
-const FILE_OP_SUPPORTED: bool = cfg!(any(
-    all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(target_arch = "sparc", target_arch = "sparc64"))
-    ),
-    windows
-));
+const FILE_OP_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android", windows));
 
 /// Check the result of a file based reflink, return `true` if the content
 /// should be checked.

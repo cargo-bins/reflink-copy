@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
-    fs::{remove_file, File, Permissions},
+    fs::{File, Permissions, remove_file},
     io,
     path::Path,
 };

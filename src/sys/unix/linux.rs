@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path};
 
-use crate::sys::utility::{log_fallback, AutoRemovedFile};
+use crate::sys::utility::{AutoRemovedFile, log_fallback};
 
 mod ffi {
     use crate::sys::utility::cvt;

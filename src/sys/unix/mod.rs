@@ -1,20 +1,20 @@
-use cfg_if::cfg_if;
-
-cfg_if! {
-    if #[cfg(any(target_os = "linux", target_os = "android"))] {
+cfg_select! {
+    any(target_os = "linux", target_os = "android") => {
         mod linux;
         pub use linux::{reflink, reflink_file, reflink_file_to_path, reflink_or_copy};
         #[cfg(feature = "cap-std")]
         pub use linux::reflink_file_to_dir;
         pub(crate) use linux::reflink_block;
-    } else if #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos"))] {
+    }
+    any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos") => {
         mod macos;
         pub use macos::{reflink, reflink_file_to_path, reflink_or_copy};
         #[cfg(feature = "cap-std")]
         pub use macos::reflink_file_to_dir;
         pub use super::reflink_file_not_supported as reflink_file;
         pub(crate) use super::reflink_block_not_supported as reflink_block;
-    } else {
+    }
+    _ => {
         pub use super::reflink_not_supported as reflink;
         pub use super::copy_only as reflink_or_copy;
         pub use super::reflink_file_not_supported as reflink_file;

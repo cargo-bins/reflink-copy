@@ -1,4 +1,4 @@
-use crate::sys::{self, borrow_file, BorrowedFile};
+use crate::sys::{self, BorrowedFile, borrow_file};
 use std::fs::File;
 use std::io;
 use std::num::NonZeroU64;
@@ -12,8 +12,8 @@ use std::num::NonZeroU64;
 /// If you need to clone an entire file, consider using the [`reflink`] or [`reflink_or_copy`]
 /// functions instead.
 ///
-/// > Note: Currently the function works only for windows, linux and android. It returns `Err` for
-///   any other platform.
+/// > Note: Currently the function works only for windows, linux and android platforms. It returns
+/// > `Err` for any other platform.
 ///
 /// # General restrictions
 ///
@@ -56,9 +56,9 @@ use std::num::NonZeroU64;
 ///   clone runs without it.
 ///
 /// > Note: In order to handle blocks larger than 4GB,
-///   [`ReflinkBlockBuilder::reflink_block`] splits these big blocks into smaller ones.
-///   Each smaller block is 4GB minus the cluster size. This means there might be more than one API
-///   call needed for the larger blocks.
+/// > [`ReflinkBlockBuilder::reflink_block`] splits these big blocks into smaller ones.
+/// > Each smaller block is 4GB minus the cluster size. This means there might be more than one API
+/// > call needed for the larger blocks.
 ///
 /// More information about block cloning on Windows can be found by the
 /// [link](https://learn.microsoft.com/en-us/windows/win32/fileio/block-cloning).

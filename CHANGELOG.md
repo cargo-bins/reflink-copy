@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.35](https://github.com/cargo-bins/reflink-copy/compare/v0.1.34...v0.1.35) - 2026-12-25
+
+### Fixed
+
+- Make reflink_or_copy fall back on any clone error, into the same file ([#270](https://github.com/cargo-bins/reflink-copy/pull/270))
+- Don't empty a file reflinked to itself ([#269](https://github.com/cargo-bins/reflink-copy/pull/269))
+- Copy the integrity setting to the destination on Windows ([#275](https://github.com/cargo-bins/reflink-copy/pull/275))
+
+### Other
+
+- Drop rustix, support ReflinkBlockBuilder on Android ([#271](https://github.com/cargo-bins/reflink-copy/pull/271))
+- Bump windows-sys from 0.61.2 to 0.101.0 ([#260](https://github.com/cargo-bins/reflink-copy/pull/260))
+- Update the docs, require reflink on macOS CI, edition 2024 ([#274](https://github.com/cargo-bins/reflink-copy/pull/274))
+- replace cfg-if with cfg_select!, MSRV 1.95 ([#273](https://github.com/cargo-bins/reflink-copy/pull/273))
+- Check macOS and Windows on Linux runners ([#276](https://github.com/cargo-bins/reflink-copy/pull/276))
+
 ## [0.1.34](https://github.com/cargo-bins/reflink-copy/compare/v0.1.33...v0.1.34) - 2026-12-05
 
 ### Fixed

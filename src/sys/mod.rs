@@ -3,7 +3,12 @@ use std::{fs, io};
 
 use cfg_if::cfg_if;
 
+mod or_copy;
 mod utility;
+
+#[cfg(all(feature = "cap-std", any(unix, windows)))]
+pub use self::or_copy::reflink_file_to_dir_or_copy;
+pub use self::or_copy::{reflink_file_or_copy, reflink_file_to_path_or_copy};
 
 cfg_if! {
     if #[cfg(unix)] {
@@ -60,8 +65,8 @@ pub fn reflink_not_supported(_from: &Path, _to: &Path) -> std::io::Result<()> {
 
 /// `reflink_or_copy` for the platforms without reflink.
 #[allow(dead_code)]
-pub fn copy_only(from: &Path, to: &Path) -> io::Result<Option<u64>> {
-    utility::copy_to_new(from, to).map(Some)
+pub fn copy_only(from: &Path, to: &Path) -> io::Result<crate::ReflinkOutcome> {
+    utility::copy_to_new(from, to)
 }
 
 #[allow(dead_code)]

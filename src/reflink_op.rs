@@ -1,3 +1,4 @@
+use crate::ReflinkOutcome;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -5,7 +6,8 @@ use std::path::Path;
 /// Reflink `self` into `other`.
 ///
 /// This trait unifies the path based and the file based APIs. Every
-/// implementation is a thin wrapper around one of the free functions.
+/// implementation is a thin wrapper around one of the free functions, and
+/// around the one with the suffix `_or_copy` for [`ReflinkOp::reflink_or_copy`].
 ///
 /// # Implementations
 ///
@@ -37,6 +39,10 @@ use std::path::Path;
 pub trait ReflinkOp<Other: ?Sized = Self> {
     /// Reflink `self` into `other`.
     fn reflink(&self, other: &Other) -> io::Result<()>;
+
+    /// Same as [`ReflinkOp::reflink`], except that the content is copied if it
+    /// can't be reflinked.
+    fn reflink_or_copy(&self, other: &Other) -> io::Result<ReflinkOutcome>;
 }
 
 impl ReflinkOp for Path {
@@ -44,6 +50,12 @@ impl ReflinkOp for Path {
     #[inline]
     fn reflink(&self, other: &Path) -> io::Result<()> {
         crate::reflink(self, other)
+    }
+
+    /// Same as [`reflink_or_copy`](crate::reflink_or_copy).
+    #[inline]
+    fn reflink_or_copy(&self, other: &Path) -> io::Result<ReflinkOutcome> {
+        crate::reflink_or_copy(self, other)
     }
 }
 
@@ -53,6 +65,12 @@ impl ReflinkOp for File {
     fn reflink(&self, other: &File) -> io::Result<()> {
         crate::reflink_file(self, other)
     }
+
+    /// Same as [`reflink_file_or_copy`](crate::reflink_file_or_copy).
+    #[inline]
+    fn reflink_or_copy(&self, other: &File) -> io::Result<ReflinkOutcome> {
+        crate::reflink_file_or_copy(self, other)
+    }
 }
 
 impl ReflinkOp<Path> for File {
@@ -60,6 +78,12 @@ impl ReflinkOp<Path> for File {
     #[inline]
     fn reflink(&self, other: &Path) -> io::Result<()> {
         crate::reflink_file_to_path(self, other)
+    }
+
+    /// Same as [`reflink_file_to_path_or_copy`](crate::reflink_file_to_path_or_copy).
+    #[inline]
+    fn reflink_or_copy(&self, other: &Path) -> io::Result<ReflinkOutcome> {
+        crate::reflink_file_to_path_or_copy(self, other)
     }
 }
 
@@ -69,6 +93,12 @@ impl<P: AsRef<Path> + ?Sized> ReflinkOp<(&cap_std::fs::Dir, &P)> for File {
     #[inline]
     fn reflink(&self, (dir, path): &(&cap_std::fs::Dir, &P)) -> io::Result<()> {
         crate::reflink_file_to_dir(self, dir, path)
+    }
+
+    /// Same as [`reflink_file_to_dir_or_copy`](crate::reflink_file_to_dir_or_copy).
+    #[inline]
+    fn reflink_or_copy(&self, (dir, path): &(&cap_std::fs::Dir, &P)) -> io::Result<ReflinkOutcome> {
+        crate::reflink_file_to_dir_or_copy(self, dir, path)
     }
 }
 
@@ -85,5 +115,14 @@ where
         let (src_dir, src_path) = self;
         let src = src_dir.open(src_path)?.into_std();
         crate::reflink_file_to_dir(&src, dir, path)
+    }
+
+    /// Opens the source in its `Dir`, then same as
+    /// [`reflink_file_to_dir_or_copy`](crate::reflink_file_to_dir_or_copy).
+    #[inline]
+    fn reflink_or_copy(&self, (dir, path): &(&cap_std::fs::Dir, &Q)) -> io::Result<ReflinkOutcome> {
+        let (src_dir, src_path) = self;
+        let src = src_dir.open(src_path)?.into_std();
+        crate::reflink_file_to_dir_or_copy(&src, dir, path)
     }
 }

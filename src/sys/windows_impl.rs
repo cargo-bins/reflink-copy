@@ -1,5 +1,5 @@
 use super::utility::{log_fallback, AutoRemovedFile};
-use crate::ReflinkSupport;
+use crate::{ReflinkOutcome, ReflinkSupport};
 use std::num::NonZeroU64;
 
 use std::{
@@ -20,8 +20,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, MAX_PATH},
     Storage::FileSystem::{
-        GetFileSizeEx, GetVolumeInformationByHandleW, GetVolumeInformationW,
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileSizeEx,
+        GetVolumeInformationByHandleW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+        GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ID_INFO,
     },
     System::{
         Ioctl::{
@@ -53,15 +54,15 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&File::open(from)?, to)
 }
 
-pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<ReflinkOutcome> {
     let from_file = File::open(from)?;
     let dest = AutoRemovedFile::create_new(&from_file, to)?;
 
     match reflink_file(&from_file, dest.as_inner_file()) {
-        Ok(()) => dest.persist().map(|()| None),
+        Ok(()) => dest.persist().map(|()| ReflinkOutcome::Reflinked),
         Err(err) => {
             log_fallback(&err);
-            dest.persist_copy_of(from).map(Some)
+            dest.persist_copy_of(from)
         }
     }
 }
@@ -135,6 +136,40 @@ fn volume_information(file: &File) -> io::Result<(u32, u32)> {
         )
     })?;
     Ok((serial, flags))
+}
+
+/// The serial number of the volume `file` is on, and the id of `file` in it.
+pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
+    let handle = file.as_raw_handle() as HANDLE;
+
+    let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: FileIdInfo writes a FILE_ID_INFO.
+    let ret = cvt(unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    });
+    if ret.is_ok() {
+        // SAFETY: the call succeeded and filled in the whole struct.
+        let info = unsafe { info.assume_init() };
+        return Ok((
+            info.VolumeSerialNumber,
+            u128::from_le_bytes(info.FileId.Identifier),
+        ));
+    }
+
+    // Not all file systems, e.g. FAT, support FILE_ID_INFO.
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    cvt(unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) })?;
+    // SAFETY: the call succeeded and filled in the whole struct.
+    let info = unsafe { info.assume_init() };
+    Ok((
+        info.dwVolumeSerialNumber.into(),
+        (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow),
+    ))
 }
 
 fn clone_file(src: &File, dest: &File) -> io::Result<()> {

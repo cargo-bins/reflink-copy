@@ -16,10 +16,13 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod overwrite;
 mod reflink_block;
 mod reflink_op;
 mod sys;
 
+use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
@@ -28,8 +31,7 @@ use std::path::Path;
 /// Copies a file using COW semantics.
 ///
 /// For compatibility reasons with macOS, the target file will be created using `OpenOptions::create_new`.
-/// If you want to overwrite existing files, make sure you manually delete the target file first
-/// if it exists.
+/// If you want to overwrite existing files, use [`reflink_overwrite`].
 ///
 /// ```rust
 /// match reflink_copy::reflink("src.txt", "dest.txt") {
@@ -68,36 +70,48 @@ use std::path::Path;
 pub fn reflink(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     #[cfg_attr(feature = "tracing", tracing_attributes::instrument(name = "reflink"))]
     fn inner(from: &Path, to: &Path) -> io::Result<()> {
-        sys::reflink(from, to).map_err(|err| add_not_regular_file_context(err, || from.is_file()))
+        sys::reflink(from, to).map_err(|err| add_not_regular_file_context(err, || from.metadata()))
     }
 
     inner(from.as_ref(), to.as_ref())
 }
 
-/// Linux and Windows return an inscrutable error when the source is a directory, so add the real
-/// problem to `err` if `is_file` returns `false`. They follow symlinks, and so should `is_file`.
+/// Linux and Windows return an inscrutable error when the source is a directory, so return the real
+/// problem with `err` as its source if `metadata` is not the one of a regular file.
 ///
 /// According to <https://www.manpagez.com/man/2/clonefile/>, macOS otoh can reflink files,
 /// directories and symlinks, so the original error is fine there.
-fn add_not_regular_file_context(err: io::Error, is_file: impl FnOnce() -> bool) -> io::Error {
-    if !cfg!(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos"
-    )) && !is_file()
-    {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("the source is not an existing regular file: {}", err),
-        )
-    } else {
+fn add_not_regular_file_context(
+    err: io::Error,
+    metadata: impl FnOnce() -> io::Result<fs::Metadata>,
+) -> io::Error {
+    if cfg!(target_vendor = "apple") || metadata().map_or(true, |m| m.is_file()) {
         err
+    } else {
+        NotRegularFile(Some(err)).into()
     }
 }
 
-fn is_file(file: &fs::File) -> bool {
-    file.metadata().is_ok_and(|m| m.is_file())
+/// The source is not a regular file, and the error it caused, if it was tried.
+#[derive(Debug)]
+struct NotRegularFile(Option<io::Error>);
+
+impl fmt::Display for NotRegularFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the source is not a regular file")
+    }
+}
+
+impl Error for NotRegularFile {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.as_ref().map(|err| err as _)
+    }
+}
+
+impl From<NotRegularFile> for io::Error {
+    fn from(err: NotRegularFile) -> Self {
+        Self::new(ErrorKind::InvalidInput, err)
+    }
 }
 
 /// Reflinks the whole content of the opened file `from` into the opened file `to`.
@@ -138,7 +152,7 @@ fn is_file(file: &fs::File) -> bool {
     tracing_attributes::instrument(name = "reflink_file")
 )]
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
-    sys::reflink_file(from, to).map_err(|err| add_not_regular_file_context(err, || is_file(from)))
+    sys::reflink_file(from, to).map_err(|err| add_not_regular_file_context(err, || from.metadata()))
 }
 
 /// Reflinks the opened file `from` into a new file at `to`.
@@ -158,7 +172,7 @@ pub fn reflink_file_to_path(from: &fs::File, to: impl AsRef<Path>) -> io::Result
     )]
     fn inner(from: &fs::File, to: &Path) -> io::Result<()> {
         sys::reflink_file_to_path(from, to)
-            .map_err(|err| add_not_regular_file_context(err, || is_file(from)))
+            .map_err(|err| add_not_regular_file_context(err, || from.metadata()))
     }
 
     inner(from, to.as_ref())
@@ -198,25 +212,36 @@ pub fn reflink_file_to_dir(
     )]
     fn inner(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
         sys::reflink_file_to_dir(from, dir, to)
-            .map_err(|err| add_not_regular_file_context(err, || is_file(from)))
+            .map_err(|err| add_not_regular_file_context(err, || from.metadata()))
     }
 
     inner(from, dir, to.as_ref())
 }
 
+/// How the content of the source got into the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflinkOutcome {
+    /// The destination is a reflink of the source.
+    Reflinked,
+    /// The source could not be reflinked, so this many bytes were copied.
+    ///
+    /// The file system can still share the data, if it does so for every copy.
+    Copied(u64),
+}
+
 /// Attempts to reflink a file. If the operation fails, a conventional copy operation is
 /// attempted as a fallback.
 ///
-/// If the function reflinked a file, the return value will be `Ok(None)`.
-///
-/// If the function copied a file, the return value will be `Ok(Some(written))`.
+/// The return value tells which of them was done.
 ///
 /// If target file already exists, operation fails with [`ErrorKind::AlreadyExists`].
 ///
 /// ```rust
+/// use reflink_copy::ReflinkOutcome;
+///
 /// match reflink_copy::reflink_or_copy("src.txt", "dest.txt") {
-///     Ok(None) => println!("file has been reflinked"),
-///     Ok(Some(written)) => println!("file has been copied ({} bytes)", written),
+///     Ok(ReflinkOutcome::Reflinked) => println!("file has been reflinked"),
+///     Ok(ReflinkOutcome::Copied(written)) => println!("file has been copied ({} bytes)", written),
 ///     Err(e) => println!("an error occured: {:?}", e)
 /// }
 /// ```
@@ -239,23 +264,98 @@ pub fn reflink_file_to_dir(
 /// fail if reflinking failed. Macos supports reflinking symlinks, which is supported by the
 /// fallback.
 #[inline(always)]
-pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<Option<u64>> {
+pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<ReflinkOutcome> {
     #[cfg_attr(
         feature = "tracing",
         tracing_attributes::instrument(name = "reflink_or_copy")
     )]
-    fn inner(from: &Path, to: &Path) -> io::Result<Option<u64>> {
-        sys::reflink_or_copy(from, to).map_err(|err| match err.kind() {
-            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => err,
-            _ if from.is_file() => err,
-            _ => io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("the source path is not an existing regular file: {}", err),
-            ),
-        })
+    fn inner(from: &Path, to: &Path) -> io::Result<ReflinkOutcome> {
+        sys::reflink_or_copy(from, to)
+            .map_err(|err| add_not_regular_file_context(err, || from.metadata()))
     }
 
     inner(from.as_ref(), to.as_ref())
+}
+
+/// Same as [`reflink_file`], except that the content is copied if it can't be reflinked, like
+/// [`reflink_or_copy`] does.
+///
+/// The position of both files is unspecified afterwards. If both are the same file, it fails and
+/// the content is kept.
+#[cfg_attr(
+    feature = "tracing",
+    tracing_attributes::instrument(name = "reflink_file_or_copy")
+)]
+pub fn reflink_file_or_copy(from: &fs::File, to: &fs::File) -> io::Result<ReflinkOutcome> {
+    sys::reflink_file_or_copy(from, to)
+        .map_err(|err| add_not_regular_file_context(err, || from.metadata()))
+}
+
+/// Same as [`reflink_file_to_path`], except that the content is copied if it can't be reflinked,
+/// like [`reflink_or_copy`] does.
+///
+/// The position of `from` is unspecified afterwards. On all platforms, a copy only has the content
+/// and the permissions of the source.
+#[inline(always)]
+pub fn reflink_file_to_path_or_copy(
+    from: &fs::File,
+    to: impl AsRef<Path>,
+) -> io::Result<ReflinkOutcome> {
+    #[cfg_attr(
+        feature = "tracing",
+        tracing_attributes::instrument(name = "reflink_file_to_path_or_copy")
+    )]
+    fn inner(from: &fs::File, to: &Path) -> io::Result<ReflinkOutcome> {
+        sys::reflink_file_to_path_or_copy(from, to)
+            .map_err(|err| add_not_regular_file_context(err, || from.metadata()))
+    }
+
+    inner(from, to.as_ref())
+}
+
+/// Same as [`reflink_file_to_dir`], except that the content is copied if it can't be reflinked,
+/// like [`reflink_file_to_path_or_copy`] does.
+#[cfg(all(feature = "cap-std", any(unix, windows)))]
+#[inline(always)]
+pub fn reflink_file_to_dir_or_copy(
+    from: &fs::File,
+    dir: &cap_std::fs::Dir,
+    to: impl AsRef<Path>,
+) -> io::Result<ReflinkOutcome> {
+    #[cfg_attr(
+        feature = "tracing",
+        tracing_attributes::instrument(name = "reflink_file_to_dir_or_copy")
+    )]
+    fn inner(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<ReflinkOutcome> {
+        sys::reflink_file_to_dir_or_copy(from, dir, to)
+            .map_err(|err| add_not_regular_file_context(err, || from.metadata()))
+    }
+
+    inner(from, dir, to.as_ref())
+}
+
+/// Same as [`reflink`], except that an existing `to` is replaced.
+///
+/// `from` is reflinked to a temporary file next to `to`, which is then renamed to `to`. So `to`
+/// always is either the old or the new file, and it is not changed if this fails.
+///
+/// `to` becomes a new file: other hard links to the old one keep the old content, and if `to` is a
+/// symlink, the symlink itself is replaced. `from` must be a regular file, or a symlink to one.
+#[inline(always)]
+pub fn reflink_overwrite(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    overwrite::overwrite(from.as_ref(), to.as_ref(), |from, to| reflink(from, to))
+}
+
+/// Same as [`reflink_or_copy`], except that an existing `to` is replaced, like
+/// [`reflink_overwrite`] does.
+#[inline(always)]
+pub fn reflink_or_copy_overwrite(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> io::Result<ReflinkOutcome> {
+    overwrite::overwrite(from.as_ref(), to.as_ref(), |from, to| {
+        reflink_or_copy(from, to)
+    })
 }
 
 /// Checks whether reflink is supported on the filesystem for the specified source and target paths.
@@ -288,7 +388,7 @@ pub fn check_reflink_support(
 }
 
 /// Enum indicating the reflink support status.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReflinkSupport {
     /// Reflink is supported.
     Supported,

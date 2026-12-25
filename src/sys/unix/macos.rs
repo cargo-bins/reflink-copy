@@ -6,7 +6,10 @@ use std::{
     path::Path,
 };
 
-use crate::sys::utility::{copy_to_new, log_fallback};
+use crate::{
+    sys::utility::{copy_to_new, log_fallback},
+    ReflinkOutcome,
+};
 
 fn cstr(path: &Path) -> io::Result<CString> {
     Ok(CString::new(path.as_os_str().as_bytes())?)
@@ -48,9 +51,9 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     ffi::clonefile(&cstr(from)?, &cstr(to)?)
 }
 
-pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<ReflinkOutcome> {
     match reflink(from, to) {
-        Ok(()) => Ok(None),
+        Ok(()) => Ok(ReflinkOutcome::Reflinked),
         Err(err)
             if matches!(
                 err.kind(),
@@ -63,7 +66,7 @@ pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
         }
         Err(err) => {
             log_fallback(&err);
-            copy_to_new(from, to).map(Some)
+            copy_to_new(from, to)
         }
     }
 }

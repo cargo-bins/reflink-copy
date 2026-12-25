@@ -6,9 +6,11 @@ use std::{
     path::Path,
 };
 
+use crate::ReflinkOutcome;
+
 #[cfg(unix)]
 use std::os::unix::{
-    fs::{OpenOptionsExt, PermissionsExt},
+    fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     io::{AsFd, AsRawFd, BorrowedFd, RawFd},
 };
 
@@ -93,13 +95,15 @@ impl<'a> AutoRemovedFile<'a> {
     ///
     /// Only for files from [`AutoRemovedFile::create_new`], [`fs::copy`] can't be bounded by a
     /// `Dir`.
-    pub fn persist_copy_of(mut self, from: &Path) -> io::Result<u64> {
+    pub fn persist_copy_of(mut self, from: &Path) -> io::Result<ReflinkOutcome> {
         #[cfg(all(feature = "cap-std", any(unix, windows)))]
         debug_assert!(self.dir.is_none());
 
         // Close it first, an opened file may not be writable by others on windows.
         self.inner = None;
-        fs::copy(from, self.path).inspect_err(|_| self.remove())
+        fs::copy(from, self.path)
+            .map(ReflinkOutcome::Copied)
+            .inspect_err(|_| self.remove())
     }
 
     pub fn as_inner_file(&self) -> &File {
@@ -127,8 +131,27 @@ impl<'a> AutoRemovedFile<'a> {
 }
 
 /// [`fs::copy`] into a new file: fails if `to` exists.
-pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<u64> {
+pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<ReflinkOutcome> {
     AutoRemovedFile::create_new(&File::open(from)?, to)?.persist_copy_of(from)
+}
+
+/// Whether `a` and `b` are the same file, e.g. through a hard link.
+///
+/// This can also be true for different files, since some file systems, such as
+/// bcachefs with snapshots, don't have unique inode numbers.
+pub(super) fn is_same_file(a: &File, b: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    fn file_id(file: &File) -> io::Result<(u64, u64)> {
+        file.metadata().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    use super::windows_impl::file_id;
+    #[cfg(not(any(unix, windows)))]
+    fn file_id(_: &File) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    Ok(file_id(a)? == file_id(b)?)
 }
 
 /// Converts the return value of a libc function into [`io::Result`].
@@ -210,7 +233,7 @@ mod test {
         fs::write(&src, b"content").unwrap();
         fs::set_permissions(&src, Permissions::from_mode(0o444)).unwrap();
 
-        assert_eq!(copy_to_new(&src, &dest).unwrap(), 7);
+        assert_eq!(copy_to_new(&src, &dest).unwrap(), ReflinkOutcome::Copied(7));
         assert_eq!(fs::read(&dest).unwrap(), b"content");
         assert_eq!(mode(&dest), 0o444);
     }

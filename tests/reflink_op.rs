@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 
-use reflink_copy::ReflinkOp;
+use reflink_copy::{ReflinkOp, ReflinkOutcome};
 use tempfile::TempDir;
 
 const DATA_LEN: usize = 3 * 64 * 1024 + 7;
@@ -249,9 +249,17 @@ fn file_src_is_dir() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
     assert!(!dest_path.exists());
 
-    let dest = File::create_new(&dest_path).unwrap();
+    let err = src.reflink_or_copy(dest_path.as_path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
+    assert!(!dest_path.exists());
+
+    fs::write(&dest_path, b"old").unwrap();
+    let dest = File::options().write(true).open(&dest_path).unwrap();
     let err = src.reflink(&dest).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
+    let err = src.reflink_or_copy(&dest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
+    assert_eq!(fs::read(&dest_path).unwrap(), b"old");
 }
 
 const FILE_TO_PATH_SUPPORTED: bool = FILE_OP_SUPPORTED
@@ -261,6 +269,86 @@ const FILE_TO_PATH_SUPPORTED: bool = FILE_OP_SUPPORTED
         target_os = "tvos",
         target_os = "watchos"
     ));
+
+/// Check the result of a `reflink_or_copy` of [`data`].
+fn check_outcome(res: io::Result<ReflinkOutcome>, must_reflink: bool) {
+    match res.unwrap() {
+        ReflinkOutcome::Reflinked => (),
+        ReflinkOutcome::Copied(len) => {
+            assert!(!must_reflink);
+            assert_eq!(len, DATA_LEN as u64);
+        }
+    }
+}
+
+#[test]
+fn file_to_file_or_copy() {
+    let (dir, must_succeed) = test_dir();
+    let src_path = dir.path().join("src");
+    fs::write(&src_path, data()).unwrap();
+    let mut src = File::open(&src_path).unwrap();
+
+    for old_len in [0, 3, DATA_LEN * 2] {
+        let dest_path = dir.path().join("dest");
+        fs::write(&dest_path, vec![0xffu8; old_len]).unwrap();
+        let mut dest = File::options()
+            .read(true)
+            .write(true)
+            .open(&dest_path)
+            .unwrap();
+
+        // The positions don't matter.
+        src.seek(io::SeekFrom::Start(5)).unwrap();
+        dest.seek(io::SeekFrom::Start(2)).unwrap();
+
+        check_outcome(src.reflink_or_copy(&dest), must_succeed);
+        assert_eq!(read_all(&dest), data());
+    }
+}
+
+#[test]
+fn file_to_itself_or_copy() {
+    let (dir, _) = test_dir();
+    let path = dir.path().join("file");
+    let link = dir.path().join("link");
+    fs::write(&path, data()).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+
+    let src = File::open(&path).unwrap();
+    for dest in [&path, &link] {
+        let dest = File::options().write(true).open(dest).unwrap();
+        let err = src.reflink_or_copy(&dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
+        assert_eq!(fs::read(&path).unwrap(), data());
+    }
+}
+
+#[test]
+fn path_or_file_to_path_or_copy() {
+    let (dir, must_succeed) = test_dir();
+    let src_path = dir.path().join("src");
+    fs::write(&src_path, data()).unwrap();
+    // Both must also work for a read-only source.
+    let mut permissions = fs::metadata(&src_path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&src_path, permissions.clone()).unwrap();
+    let mut src = File::open(&src_path).unwrap();
+    src.seek(io::SeekFrom::Start(5)).unwrap();
+
+    let dest = dir.path().join("dest");
+    check_outcome(src.reflink_or_copy(dest.as_path()), must_succeed);
+    let dest2 = dir.path().join("dest2");
+    check_outcome(src_path.reflink_or_copy(&dest2), must_succeed);
+
+    for dest in [&dest, &dest2] {
+        assert_eq!(fs::read(dest).unwrap(), data());
+        assert_eq!(fs::metadata(dest).unwrap().permissions(), permissions);
+
+        let err = src.reflink_or_copy(dest.as_path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{:?}", err);
+        assert_eq!(fs::read(dest).unwrap(), data());
+    }
+}
 
 #[test]
 fn file_to_path() {
@@ -394,6 +482,28 @@ mod cap_std_tests {
                 false
             }
         }
+    }
+
+    #[test]
+    fn dir_to_dir_or_copy() {
+        let (tmp, must_succeed) = test_dir();
+        let dir = open_dir(&tmp);
+        dir.create_dir("sub").unwrap();
+        let src = File::open(tmp.path().join("src")).unwrap();
+
+        check_outcome(src.reflink_or_copy(&(&dir, "dest")), must_succeed);
+        check_outcome(
+            (&dir, "src").reflink_or_copy(&(&dir, "sub/dest")),
+            must_succeed,
+        );
+        for name in ["dest", "sub/dest"] {
+            assert_eq!(fs::read(tmp.path().join(name)).unwrap(), data());
+        }
+
+        src.reflink_or_copy(&(&dir, "../escaped")).unwrap_err();
+        let err = src.reflink_or_copy(&(&dir, "dest")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{:?}", err);
+        assert_eq!(dir.read("dest").unwrap(), data());
     }
 
     #[test]

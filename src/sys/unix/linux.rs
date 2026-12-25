@@ -1,6 +1,9 @@
 use std::{fs, io, path::Path};
 
-use crate::sys::utility::{log_fallback, AutoRemovedFile};
+use crate::{
+    sys::{reflink_file_to_path_or_copy, utility::AutoRemovedFile},
+    ReflinkOutcome,
+};
 
 mod ffi {
     use crate::sys::utility::cvt;
@@ -49,27 +52,8 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&fs::File::open(from)?, to)
 }
 
-pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
-    let from = &fs::File::open(from)?;
-    let dest = AutoRemovedFile::create_new(from, to)?;
-
-    // Whatever the error is, a copy may still work: restricted systems such as
-    // containers and Android can return e.g. EPERM or EACCES for the ioctl.
-    let copied = match ffi::ficlone(&dest, from) {
-        Ok(()) => None,
-        // Something is wrong with the disk or the kernel, and a copy could hide
-        // that by silently writing bad data, see <https://bugs.gnu.org/60489>.
-        Err(err) if err.raw_os_error() == Some(libc::EIO) => return Err(err),
-        // E.g. a directory, or a device which could be read forever.
-        Err(err) if !crate::is_file(from) => return Err(err),
-        Err(err) => {
-            log_fallback(&err);
-            Some(io::copy(&mut &*from, &mut dest.as_inner_file())?)
-        }
-    };
-
-    dest.persist()?;
-    Ok(copied)
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<ReflinkOutcome> {
+    reflink_file_to_path_or_copy(&fs::File::open(from)?, to)
 }
 
 pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {

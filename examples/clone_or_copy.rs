@@ -1,5 +1,7 @@
 // cargo run --example clone_or_copy V:\file.bin V:\file-clone.bin
 
+use reflink_copy::ReflinkOutcome;
+
 fn main() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 3 {
@@ -11,8 +13,8 @@ fn main() -> std::io::Result<()> {
 
     let result = reflink_copy::reflink_or_copy(src_file, tgt_file)?;
     match result {
-        Some(_) => println!("File has been copied"),
-        None => println!("File has been cloned"),
+        ReflinkOutcome::Copied(_) => println!("File has been copied"),
+        ReflinkOutcome::Reflinked => println!("File has been cloned"),
     }
     Ok(())
 }

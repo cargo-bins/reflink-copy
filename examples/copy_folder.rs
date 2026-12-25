@@ -1,4 +1,4 @@
-use reflink_copy::ReflinkSupport;
+use reflink_copy::{ReflinkOutcome, ReflinkSupport};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -36,10 +36,11 @@ fn main() -> io::Result<()> {
                 }
                 ReflinkSupport::Unknown => {
                     let result = reflink_copy::reflink_or_copy(entry.path(), target_path)?;
-                    if result.is_some() {
-                        copied_count = copied_count.saturating_add(1);
-                    } else {
-                        reflinked_count = reflinked_count.saturating_add(1);
+                    match result {
+                        ReflinkOutcome::Reflinked => {
+                            reflinked_count = reflinked_count.saturating_add(1)
+                        }
+                        ReflinkOutcome::Copied(_) => copied_count = copied_count.saturating_add(1),
                     }
                 }
                 ReflinkSupport::NotSupported => {

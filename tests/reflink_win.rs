@@ -1,7 +1,8 @@
 #![cfg(windows)]
 
 use reflink_copy::{
-    check_reflink_support, reflink, reflink_or_copy, ReflinkBlockBuilder, ReflinkOp, ReflinkSupport,
+    check_reflink_support, reflink, reflink_or_copy, ReflinkBlockBuilder, ReflinkOp,
+    ReflinkOutcome, ReflinkSupport,
 };
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -129,7 +130,7 @@ fn test_reflink_or_copy_on_supported_config() -> std::io::Result<()> {
     let to = make_subfolder(&refs1_dir(), line!())?;
     create_test_file(&from.join(FILENAME))?;
     let result = reflink_or_copy(from.join(FILENAME), to.join(FILENAME))?;
-    assert_eq!(result, None);
+    assert_eq!(result, ReflinkOutcome::Reflinked);
     Ok(())
 }
 
@@ -141,7 +142,7 @@ fn test_reflink_or_copy_on_unsupported_config() -> std::io::Result<()> {
         let to = make_subfolder(&to, line!())?.join(FILENAME);
         create_test_file(&from)?;
         let result = reflink_or_copy(&from, &to)?;
-        assert_eq!(result, Some(FILE_SIZE as u64));
+        assert_eq!(result, ReflinkOutcome::Copied(FILE_SIZE as u64));
         compare_files_eq(&from, &to)?;
     }
     Ok(())

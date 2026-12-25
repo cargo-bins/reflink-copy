@@ -280,8 +280,8 @@ pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Resu
 /// Same as [`reflink_file`], except that the content is copied if it can't be reflinked, like
 /// [`reflink_or_copy`] does.
 ///
-/// The position of both files is unspecified afterwards. If both are the same file, it fails and
-/// the content is kept.
+/// The position of both files is unspecified afterwards. `to` must not be opened for appending. If
+/// both are the same file, its content is kept.
 #[cfg_attr(
     feature = "tracing",
     tracing_attributes::instrument(name = "reflink_file_or_copy")
@@ -336,11 +336,17 @@ pub fn reflink_file_to_dir_or_copy(
 
 /// Same as [`reflink`], except that an existing `to` is replaced.
 ///
-/// `from` is reflinked to a temporary file next to `to`, which is then renamed to `to`. So `to`
-/// always is either the old or the new file, and it is not changed if this fails.
+/// `from` is reflinked to a temporary file next to `to`, which is then renamed to `to`. So other
+/// processes see either the old or the new file, and `to` is not changed if this fails.
+///
+/// The new file is not synced to the disk, so its content can be lost on a power failure. If the
+/// process is killed, the temporary file, named `.reflink-*`, can be left behind.
 ///
 /// `to` becomes a new file: other hard links to the old one keep the old content, and if `to` is a
 /// symlink, the symlink itself is replaced. `from` must be a regular file, or a symlink to one.
+///
+/// On Windows, this fails if `to` is read-only. Since the permissions are copied as well, this
+/// includes a `to` that was created from a read-only `from`.
 #[inline(always)]
 pub fn reflink_overwrite(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     overwrite::overwrite(from.as_ref(), to.as_ref(), |from, to| reflink(from, to))

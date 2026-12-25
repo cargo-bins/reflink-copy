@@ -54,16 +54,8 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
 pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<ReflinkOutcome> {
     match reflink(from, to) {
         Ok(()) => Ok(ReflinkOutcome::Reflinked),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::AlreadyExists
-            ) =>
-        {
-            Err(err)
-        }
+        // If the source can't be read or `to` can't be created, e.g. because it
+        // exists, the copy fails with the same error.
         Err(err) => {
             log_fallback(&err);
             copy_to_new(from, to)

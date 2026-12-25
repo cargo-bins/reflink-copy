@@ -256,6 +256,25 @@ fn overwrite_errors() {
     assert_no_temp(&dir);
 }
 
+#[test]
+fn overwrite_read_only_dest() {
+    let (dir, from, to) = overwrite_dir();
+    let mut permissions = fs::metadata(&to).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&to, permissions).unwrap();
+
+    let res = reflink_or_copy_overwrite(&from, &to);
+    if cfg!(windows) {
+        let err = res.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{:?}", err);
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+    } else {
+        res.unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+    }
+    assert_no_temp(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn overwrite_symlink() {

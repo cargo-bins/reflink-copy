@@ -253,13 +253,14 @@ fn file_src_is_dir() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
     assert!(!dest_path.exists());
 
-    fs::write(&dest_path, b"old").unwrap();
+    // Larger than the directory, but it is still not truncated.
+    fs::write(&dest_path, data()).unwrap();
     let dest = File::options().write(true).open(&dest_path).unwrap();
     let err = src.reflink(&dest).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
     let err = src.reflink_or_copy(&dest).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
-    assert_eq!(fs::read(&dest_path).unwrap(), b"old");
+    assert_eq!(fs::read(&dest_path).unwrap(), data());
 }
 
 const FILE_TO_PATH_SUPPORTED: bool = FILE_OP_SUPPORTED
@@ -321,6 +322,22 @@ fn file_to_itself_or_copy() {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
         assert_eq!(fs::read(&path).unwrap(), data());
     }
+}
+
+/// The old content of `to` could not be replaced.
+#[cfg(unix)]
+#[test]
+fn file_to_appending_file_or_copy() {
+    let (dir, _) = test_dir();
+    let src_path = dir.path().join("src");
+    let dest_path = dir.path().join("dest");
+    fs::write(&src_path, data()).unwrap();
+    fs::write(&dest_path, b"old").unwrap();
+
+    let src = File::open(&src_path).unwrap();
+    let dest = File::options().append(true).open(&dest_path).unwrap();
+    let err = src.reflink_or_copy(&dest).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
 }
 
 #[test]

@@ -3,10 +3,14 @@
 
 use std::{
     fs::File,
-    io::{self, BufReader, Seek},
+    io::{self, Seek},
     path::Path,
 };
 
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use super::reflink_file as reflink_to_new_file;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::unix::reflink_to_new_file;
 use super::{
     reflink_file, reflink_file_to_path,
     utility::{is_same_file, log_fallback, AutoRemovedFile},
@@ -19,7 +23,6 @@ pub fn reflink_file_or_copy(from: &File, mut to: &File) -> io::Result<ReflinkOut
     };
     check_can_copy(from, err)?;
 
-    // Truncating `to` would lose the content.
     if is_same_file(from, to)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -27,16 +30,29 @@ pub fn reflink_file_or_copy(from: &File, mut to: &File) -> io::Result<ReflinkOut
         ));
     }
 
-    to.set_len(0)?;
     to.rewind()?;
-    copy(from, to)
+    let len = copy(from, to)?;
+    if to.stream_position()? != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the destination is opened for appending",
+        ));
+    }
+    // Never truncate `to` before the copy: if both are the same file and
+    // `is_same_file` can't tell, e.g. because of an overlay mount, that would
+    // lose the content, while the copy only writes the same bytes again.
+    to.set_len(len)?;
+    Ok(ReflinkOutcome::Copied(len))
 }
 
 pub fn reflink_file_to_path_or_copy(from: &File, to: &Path) -> io::Result<ReflinkOutcome> {
     // Apple platforms can only reflink into a new file, not into an opened one.
     // If `to` exists, creating it below fails as well.
-    if cfg!(target_vendor = "apple") && reflink_file_to_path(from, to).is_ok() {
-        return Ok(ReflinkOutcome::Reflinked);
+    if cfg!(target_vendor = "apple") {
+        match reflink_file_to_path(from, to) {
+            Ok(()) => return Ok(ReflinkOutcome::Reflinked),
+            Err(err) => log_fallback(&err),
+        }
     }
 
     fill(AutoRemovedFile::create_new(from, to)?, from)
@@ -49,8 +65,11 @@ pub fn reflink_file_to_dir_or_copy(
     to: &Path,
 ) -> io::Result<ReflinkOutcome> {
     // See `reflink_file_to_path_or_copy`.
-    if cfg!(target_vendor = "apple") && super::reflink_file_to_dir(from, dir, to).is_ok() {
-        return Ok(ReflinkOutcome::Reflinked);
+    if cfg!(target_vendor = "apple") {
+        match super::reflink_file_to_dir(from, dir, to) {
+            Ok(()) => return Ok(ReflinkOutcome::Reflinked),
+            Err(err) => log_fallback(&err),
+        }
     }
 
     fill(AutoRemovedFile::create_new_in(from, dir, to)?, from)
@@ -59,11 +78,11 @@ pub fn reflink_file_to_dir_or_copy(
 /// Fill the new file `dest` with the content of `from`, and keep it.
 fn fill(dest: AutoRemovedFile<'_>, from: &File) -> io::Result<ReflinkOutcome> {
     let to = dest.as_inner_file();
-    let outcome = match reflink_file(from, to) {
+    let outcome = match reflink_to_new_file(from, to) {
         Ok(()) => ReflinkOutcome::Reflinked,
         Err(err) => {
             check_can_copy(from, err)?;
-            copy(from, to)?
+            ReflinkOutcome::Copied(copy(from, to)?)
         }
     };
 
@@ -93,9 +112,12 @@ fn check_can_copy(from: &File, err: io::Error) -> io::Result<()> {
 }
 
 /// Copy the whole content of `from` to the current position of `to`.
-fn copy(mut from: &File, mut to: &File) -> io::Result<ReflinkOutcome> {
+fn copy(mut from: &File, mut to: &File) -> io::Result<u64> {
     // `from` may have been read already.
     from.rewind()?;
-    // The buffer is not used on Linux, which copies the file in the kernel.
-    io::copy(&mut BufReader::with_capacity(256 * 1024, from), &mut to).map(ReflinkOutcome::Copied)
+
+    // Linux copies it in the kernel, the others with the buffer of a `BufReader`.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let mut from = io::BufReader::with_capacity(256 * 1024, from);
+    io::copy(&mut from, &mut to)
 }

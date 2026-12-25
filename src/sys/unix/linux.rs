@@ -71,10 +71,16 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
     dest.persist()
 }
 
+/// [`reflink_file`] for an empty `to`, which never has to be truncated.
+pub(crate) fn reflink_to_new_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    ffi::ficlone(to, from)
+}
+
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
     // `to` first: if both are the same file and it grows meanwhile, it is not cut.
     let to_len = to.metadata()?.len();
-    let from_len = from.metadata()?.len();
+    let from_metadata = from.metadata()?;
+    let from_len = from_metadata.len();
 
     // FICLONE never shrinks `to`: if `to` is larger than `from`, it either
     // keeps the old tail of `to` (`from` ends at a block boundary) or fails
@@ -83,7 +89,9 @@ pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
     //
     // Never truncate to 0 instead: both may be the same file, which FICLONE
     // rejects with EINVAL, and its content must not be lost.
-    if to_len > from_len {
+    //
+    // If `from` is not a regular file, the clone fails, so leave `to` alone.
+    if from_metadata.is_file() && to_len > from_len {
         to.set_len(from_len)?;
     }
     ffi::ficlone(to, from)

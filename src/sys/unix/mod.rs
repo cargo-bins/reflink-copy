@@ -6,7 +6,7 @@ cfg_if! {
         pub use linux::{reflink, reflink_file, reflink_file_to_path, reflink_or_copy};
         #[cfg(feature = "cap-std")]
         pub use linux::reflink_file_to_dir;
-        pub(crate) use linux::reflink_block;
+        pub(crate) use linux::{reflink_block, reflink_to_new_file};
     } else if #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos"))] {
         mod macos;
         pub use macos::{reflink, reflink_file_to_path, reflink_or_copy};

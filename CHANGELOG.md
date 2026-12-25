@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.36](https://github.com/cargo-bins/reflink-copy/compare/v0.1.35...v0.1.36) - 2026-12-25
+
+### Other
+
+- *(deps)* bump taiki-e/install-action from 2.90.3 to 2.91.6 ([#278](https://github.com/cargo-bins/reflink-copy/pull/278))
+- *(deps)* bump walkdir from 2.5.0 to 3.1.1 ([#281](https://github.com/cargo-bins/reflink-copy/pull/281))
+
 ## [0.1.35](https://github.com/cargo-bins/reflink-copy/compare/v0.1.34...v0.1.35) - 2026-12-25
 
 ### Fixed

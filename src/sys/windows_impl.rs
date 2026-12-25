@@ -146,11 +146,10 @@ fn clone_file(src: &File, dest: &File) -> io::Result<()> {
     dest.set_sparse()?;
 
     let src_integrity_info = src.get_integrity_information()?;
-    let cluster_size: i64 = src_integrity_info.ClusterSizeInBytes.into();
-    if cluster_size != 0 {
-        if cluster_size != 4 * 1024 && cluster_size != 64 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+    let cluster_size = NonZeroU64::new(src_integrity_info.ClusterSizeInBytes.into());
+    if let Some(cluster_size) = cluster_size {
+        if !matches!(cluster_size.get(), 0x1000 | 0x10000) {
+            return Err(io::Error::other(
                 "Cluster size of source must either be 4K or 64K (restricted by ReFS)",
             ));
         }
@@ -179,26 +178,17 @@ fn clone_file(src: &File, dest: &File) -> io::Result<()> {
     dest.set_len(src_file_size)?;
 
     // We must end at a cluster boundary
-    let total_copy_len: i64 = {
-        if cluster_size == 0 {
-            src_file_size.try_into().unwrap()
-        } else {
-            // Round to the next cluster size
-            round_up(src_file_size.try_into().unwrap(), cluster_size)
-        }
+    let total_copy_len = match cluster_size {
+        Some(cluster_size) => src_file_size.next_multiple_of(cluster_size.get()),
+        None => src_file_size,
     };
 
-    let cluster_size = if cluster_size != 0 {
-        Some(NonZeroU64::new(cluster_size as u64).unwrap())
-    } else {
-        None
-    };
     reflink_block(
         src.as_handle(),
         0,
         dest.as_handle(),
         0,
-        total_copy_len as u64,
+        total_copy_len,
         cluster_size,
     )?;
     if !src_is_sparse {
@@ -253,17 +243,6 @@ impl FileExt for File {
             )
         }
     }
-}
-
-/// Rounds `num_to_round` to the next multiple of `multiple`
-///
-/// # Precondition
-///  - `multiple` > 0
-///  - `mutliple` is a power of 2
-fn round_up(num_to_round: i64, multiple: i64) -> i64 {
-    debug_assert!(multiple > 0);
-    debug_assert_eq!((multiple & (multiple - 1)), 0);
-    (num_to_round + multiple - 1) & -multiple
 }
 
 /// Checks whether reflink is supported on the filesystem for the specified source and target paths.
@@ -595,30 +574,6 @@ unsafe fn device_io_control<I, O>(
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn test_round_up() {
-        assert_eq!(round_up(0, 2), 0);
-        assert_eq!(round_up(1, 2), 2);
-        assert_eq!(round_up(2, 2), 2);
-
-        assert_eq!(round_up(15, 8), 16);
-        assert_eq!(round_up(17, 8), 24);
-
-        assert_eq!(round_up(100000, 4096), 102400);
-        assert_eq!(round_up(100000, 65536), 131072);
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_invalid_multiple_zero() {
-        round_up(10, 0);
-    }
-    #[test]
-    #[should_panic]
-    fn test_invalid_multiple_non_power_of_two() {
-        round_up(10, 3);
-    }
 
     #[test]
     fn test_get_volume_path_is_same() -> io::Result<()> {

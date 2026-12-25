@@ -179,7 +179,6 @@ name = "reflink-copy"
 version = "0.1.34"
 dependencies = [
  "cap-std",
- "cfg-if",
  "libc",
  "regex",
  "rustix 1.0.1",

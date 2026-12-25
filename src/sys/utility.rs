@@ -9,6 +9,9 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
+/// Windows denies `FSCTL_SET_INTEGRITY_INFORMATION` on a handle that cannot read.
+const NEEDS_READ: bool = cfg!(windows);
+
 /// A newly created file, removed on drop unless
 /// [`AutoRemovedFile::persist_with_same_permission_as`] is called.
 #[derive(Debug)]
@@ -24,7 +27,11 @@ pub(super) struct AutoRemovedFile<'a> {
 impl<'a> AutoRemovedFile<'a> {
     pub fn create_new(path: &'a Path) -> io::Result<Self> {
         // pass O_EXCL to mimic macos behaviour
-        let inner = File::options().write(true).create_new(true).open(path)?;
+        let inner = File::options()
+            .read(NEEDS_READ)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
 
         Ok(Self {
             inner: Some(inner),
@@ -41,7 +48,10 @@ impl<'a> AutoRemovedFile<'a> {
         let inner = dir
             .open_with(
                 path,
-                cap_std::fs::OpenOptions::new().write(true).create_new(true),
+                cap_std::fs::OpenOptions::new()
+                    .read(NEEDS_READ)
+                    .write(true)
+                    .create_new(true),
             )?
             .into_std();
 

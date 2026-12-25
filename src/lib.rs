@@ -59,6 +59,9 @@ use std::path::Path;
 /// the file (`FlushViewOfFile`). Without this, ReFS can give the target zeros where the source has
 /// cached data that is not on disk yet ([details](https://github.com/microsoft/CopyOnWrite/issues/12)).
 ///
+/// ReFS only clones between files with the same integrity setting, so `to` gets the setting of
+/// `from` instead of inheriting the one of its directory.
+///
 /// Supports ReFS on Windows Server and Windows Dev Drives. *Important note*: The windows implementation is currently
 /// untested and probably buggy. Contributions/testers with access to a Windows Server or Dev Drives are welcome.
 /// [More Information on Dev Drives](https://learn.microsoft.com/en-US/windows/dev-drive/#how-does-dev-drive-work)
@@ -131,6 +134,9 @@ fn is_file(file: &fs::File) -> bool {
 /// ## Windows
 ///
 /// Uses ioctl `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, with the same restrictions as [`reflink`].
+///
+/// ReFS only clones between files with the same integrity setting. `to` is given the setting of
+/// `from`, which only works if `to` is opened for both reading and writing.
 ///
 /// ## Other platforms
 ///

@@ -1,4 +1,4 @@
-use std::convert::TryInto;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::{fs, io, path::Path};
 
@@ -50,7 +50,8 @@ pub(crate) fn reflink_block(
     let ret = unsafe {
         libc::ioctl(
             to.as_raw_fd(),
-            libc::FICLONERANGE.try_into().unwrap(),
+            // `c_ulong` with glibc, `c_int` with musl.
+            libc::FICLONERANGE as _,
             &libc::file_clone_range {
                 src_fd: from.as_raw_fd().into(),
                 src_offset: from_offset,

@@ -7,6 +7,11 @@ on:
     branches:
       - main
 
+# Cancel superseded PR runs; every push to main still runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -18,7 +23,7 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
+          - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -61,6 +66,10 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y musl-tools
 
     - uses: Swatinem/rust-cache@v2
+
+    - name: Require reflink to succeed on APFS
+      if: runner.os == 'macOS'
+      run: echo "REFLINK_COPY_TEST_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
     - name: Test
       if: "! matrix.use-cross"
@@ -158,12 +167,19 @@ jobs:
       env:
         RUST_BACKTRACE: 1
         REFLINK_COPY_TEST_DIR: /mnt/reflink
-        
+
   cross-check:
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64-linux-android, armv7-linux-androideabi, aarch64-apple-darwin]
+        target:
+          - aarch64-linux-android
+          - armv7-linux-androideabi
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - aarch64-apple-ios
+          - x86_64-pc-windows-gnu
+          - i686-pc-windows-msvc
 
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
@@ -177,38 +193,62 @@ jobs:
     - uses: Swatinem/rust-cache@v2
 
     - name: Cross check
-      run: cargo check --target ${{ matrix.target }}
+      run: cargo clippy --no-deps --all-features --target ${{ matrix.target }} -- -D warnings
 
   check:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # The names are required checks on main, but everything runs on Linux:
+        # `os` only names the job.
+        include: &platforms
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
 
-    runs-on: ${{ matrix.os }}
+    name: check (${{ matrix.os }})
+
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+
+    runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
+
+    - name: Install rustup target
+      run: rustup target add ${{ matrix.target }}
 
     - uses: Swatinem/rust-cache@v2
 
     - name: Clippy
-      run: cargo clippy --no-deps
+      run: cargo clippy --no-deps --all-features --all-targets -- -D warnings
 
     - name: Format
       run: cargo fmt --all --check
 
-    - name: Check feature tracing
-      run: cargo check --all-features
+    - name: Check default features
+      run: cargo check
 
   minimal-versions:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include: *platforms
 
-    runs-on: ${{ matrix.os }}
+    name: minimal-versions (${{ matrix.os }})
+
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+
+    runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
+
+    - name: Install rustup target
+      run: rustup target add ${{ matrix.target }}
 
     - name: Install nightly
       run: |

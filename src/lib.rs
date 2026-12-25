@@ -104,7 +104,9 @@ fn is_file(file: &fs::File) -> bool {
 ///
 /// Unlike [`reflink`], `to` already exists: its content is replaced, so it must be opened for
 /// writing. Its permissions are left untouched, and if the operation fails its content is
-/// unspecified.
+/// unspecified. If both are the same file, it fails and the content is kept.
+///
+/// `from` must not be modified at the same time, otherwise the content of `to` is unspecified.
 ///
 /// ```no_run
 /// use std::fs::File;
@@ -121,7 +123,7 @@ fn is_file(file: &fs::File) -> bool {
 /// ## Linux / Android
 ///
 /// Uses `ioctl_ficlone`. If `to` is longer than `from`, it is truncated first, since `FICLONE`
-/// never shrinks it. If both are the same file, nothing is done.
+/// never shrinks it.
 ///
 /// ## Windows
 ///

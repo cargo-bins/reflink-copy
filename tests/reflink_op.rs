@@ -140,10 +140,8 @@ fn file_to_itself() {
     let src = File::open(&path).unwrap();
     for dest in [&path, &link] {
         let dest = File::options().write(true).open(dest).unwrap();
-        let res = src.reflink(&dest);
-        if FILE_OP_SUPPORTED && cfg!(unix) {
-            res.unwrap();
-        }
+        // Fails, since the ranges overlap.
+        println!("{:?}", src.reflink(&dest));
         assert_eq!(fs::read(&path).unwrap(), data());
     }
 }

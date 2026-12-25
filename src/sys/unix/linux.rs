@@ -1,4 +1,3 @@
-use std::os::unix::fs::MetadataExt;
 use std::{fs, io, path::Path};
 
 use crate::sys::utility::{log_fallback, AutoRemovedFile};
@@ -89,21 +88,18 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
-    let from_metadata = from.metadata()?;
-    let to_metadata = to.metadata()?;
-
-    // The same file, maybe through a hard link: it already has the right
-    // content, and truncating it would lose that.
-    if (from_metadata.dev(), from_metadata.ino()) == (to_metadata.dev(), to_metadata.ino()) {
-        return Ok(());
-    }
+    let to_len = to.metadata()?.len();
+    let from_len = from.metadata()?.len();
 
     // FICLONE never shrinks `to`: if `to` is larger than `from`, it either
     // keeps the old tail of `to` (`from` ends at a block boundary) or fails
     // with EINVAL (it does not, since a partial block cannot be cloned into
     // the middle of a file).
-    if to_metadata.len() > from_metadata.len() {
-        to.set_len(from_metadata.len())?;
+    //
+    // Never truncate to 0 instead: both may be the same file, which FICLONE
+    // rejects with EINVAL, and its content must not be lost.
+    if to_len > from_len {
+        to.set_len(from_len)?;
     }
     ffi::ficlone(to, from)
 }

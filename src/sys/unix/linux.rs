@@ -26,13 +26,19 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    // `to` first: if both are the same file and it grows meanwhile, it is not cut.
+    let to_len = to.metadata()?.len();
+    let from_len = from.metadata()?.len();
+
     // FICLONE never shrinks `to`: if `to` is larger than `from`, it either
     // keeps the old tail of `to` (`from` ends at a block boundary) or fails
     // with EINVAL (it does not, since a partial block cannot be cloned into
-    // the middle of a file). Truncate it first to replace the content,
-    // consistent with the windows implementation.
-    if to.metadata()?.len() != 0 {
-        to.set_len(0)?;
+    // the middle of a file).
+    //
+    // Never truncate to 0 instead: both may be the same file, which FICLONE
+    // rejects with EINVAL, and its content must not be lost.
+    if to_len > from_len {
+        to.set_len(from_len)?;
     }
     rustix::fs::ioctl_ficlone(to, from)?;
     Ok(())

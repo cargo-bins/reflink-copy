@@ -1,5 +1,5 @@
 use std::convert::TryInto;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 use std::{fs, io, path::Path};
 
 use crate::sys::utility::AutoRemovedFile;
@@ -9,30 +9,36 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {
-    // pass O_EXCL to mimic macos behaviour
-    let dest = AutoRemovedFile::create_new(to)?;
+    let dest = AutoRemovedFile::create_new(from, to)?;
     rustix::fs::ioctl_ficlone(&dest, from)?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist()
 }
 
 #[cfg(feature = "cap-std")]
 pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
-    // pass O_EXCL to mimic macos behaviour
-    let dest = AutoRemovedFile::create_new_in(dir, to)?;
+    let dest = AutoRemovedFile::create_new_in(from, dir, to)?;
     rustix::fs::ioctl_ficlone(&dest, from)?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist()
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    let from_metadata = from.metadata()?;
+    let to_metadata = to.metadata()?;
+
+    // The same file, maybe through a hard link: it already has the right
+    // content, and truncating it would lose that.
+    if (from_metadata.dev(), from_metadata.ino()) == (to_metadata.dev(), to_metadata.ino()) {
+        return Ok(());
+    }
+
     // FICLONE never shrinks `to`: if `to` is larger than `from`, it either
     // keeps the old tail of `to` (`from` ends at a block boundary) or fails
     // with EINVAL (it does not, since a partial block cannot be cloned into
-    // the middle of a file). Truncate it first to replace the content,
-    // consistent with the windows implementation.
-    if to.metadata()?.len() != 0 {
-        to.set_len(0)?;
+    // the middle of a file).
+    if to_metadata.len() > from_metadata.len() {
+        to.set_len(from_metadata.len())?;
     }
     rustix::fs::ioctl_ficlone(to, from)?;
     Ok(())

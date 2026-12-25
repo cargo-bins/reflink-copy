@@ -54,18 +54,18 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {
-    let dest = AutoRemovedFile::create_new(to)?;
+    let dest = AutoRemovedFile::create_new(from, to)?;
     reflink_file(from, dest.as_inner_file())?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist()
 }
 
 #[cfg(feature = "cap-std")]
 pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
-    let dest = AutoRemovedFile::create_new_in(dir, to)?;
+    let dest = AutoRemovedFile::create_new_in(from, dir, to)?;
     reflink_file(from, dest.as_inner_file())?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist()
 }
 
 /// Reflink the whole content of `src` into `dest`.

@@ -110,6 +110,72 @@ fn file_to_existing_larger_file_aligned() {
     reflink_to_existing_larger_file(&data()[..3 * 64 * 1024]);
 }
 
+/// A failed reflink does not touch a destination that needs no truncation.
+#[test]
+fn file_to_existing_smaller_file() {
+    let (dir, must_succeed) = test_dir();
+    let src_path = dir.path().join("src");
+    fs::write(&src_path, data()).unwrap();
+
+    let dest_path = dir.path().join("dest");
+    fs::write(&dest_path, b"old").unwrap();
+
+    let src = File::open(&src_path).unwrap();
+    let dest = File::options()
+        .read(true)
+        .write(true)
+        .open(&dest_path)
+        .unwrap();
+
+    if check_file_result(src.reflink(&dest), must_succeed) {
+        assert_eq!(read_all(&dest), data());
+    } else if cfg!(not(windows)) {
+        assert_eq!(read_all(&dest), b"old");
+    }
+}
+
+/// `File` to `File` must not lose the content when both are the same file.
+#[test]
+fn file_to_itself() {
+    let (dir, _) = test_dir();
+    let path = dir.path().join("file");
+    let link = dir.path().join("link");
+    fs::write(&path, data()).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+
+    let src = File::open(&path).unwrap();
+    for dest in [&path, &link] {
+        let dest = File::options().write(true).open(dest).unwrap();
+        let res = src.reflink(&dest);
+        if FILE_OP_SUPPORTED && cfg!(unix) {
+            res.unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), data());
+    }
+}
+
+/// Symlinks are followed, so an error is not about the source being a symlink.
+#[cfg(unix)]
+#[test]
+fn path_src_is_symlink() {
+    let (dir, must_succeed) = test_dir();
+    let src = dir.path().join("src");
+    fs::write(&src, data()).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&src, &link).unwrap();
+
+    let dest = dir.path().join("dest");
+    match link.reflink(&dest) {
+        Ok(()) => assert_eq!(fs::read(&dest).unwrap(), data()),
+        Err(err) => {
+            assert!(!must_succeed, "reflink failed: {:?}", err);
+            if FILE_OP_SUPPORTED {
+                assert!(err.raw_os_error().is_some(), "{:?}", err);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn file_keeps_dest_permissions() {

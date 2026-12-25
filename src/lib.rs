@@ -68,20 +68,14 @@ use std::path::Path;
 pub fn reflink(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     #[cfg_attr(feature = "tracing", tracing_attributes::instrument(name = "reflink"))]
     fn inner(from: &Path, to: &Path) -> io::Result<()> {
-        sys::reflink(from, to).map_err(|err| {
-            // We need to use `fs::symlink_metadata` here because `from.is_file()` traverses
-            // symlinks.
-            add_not_regular_file_context(err, || {
-                fs::symlink_metadata(from).is_ok_and(|m| m.is_file())
-            })
-        })
+        sys::reflink(from, to).map_err(|err| add_not_regular_file_context(err, || from.is_file()))
     }
 
     inner(from.as_ref(), to.as_ref())
 }
 
-/// Linux and Windows return an inscrutable error when the source is a directory or a symlink, so
-/// add the real problem to `err` if `is_file` returns `false`.
+/// Linux and Windows return an inscrutable error when the source is a directory, so add the real
+/// problem to `err` if `is_file` returns `false`. They follow symlinks, and so should `is_file`.
 ///
 /// According to <https://www.manpagez.com/man/2/clonefile/>, macOS otoh can reflink files,
 /// directories and symlinks, so the original error is fine there.
@@ -126,7 +120,8 @@ fn is_file(file: &fs::File) -> bool {
 ///
 /// ## Linux / Android
 ///
-/// Uses `ioctl_ficlone`. `to` is truncated first, since `FICLONE` never shrinks it.
+/// Uses `ioctl_ficlone`. If `to` is longer than `from`, it is truncated first, since `FICLONE`
+/// never shrinks it. If both are the same file, nothing is done.
 ///
 /// ## Windows
 ///

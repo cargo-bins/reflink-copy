@@ -1,34 +1,46 @@
 #![allow(dead_code)]
 
 use std::{
-    fs::{remove_file, File},
+    fs::{remove_file, File, Permissions},
     io,
     path::Path,
 };
 
 #[cfg(unix)]
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::{
+    fs::{OpenOptionsExt, PermissionsExt},
+    io::{AsFd, AsRawFd, BorrowedFd, RawFd},
+};
 
-/// A newly created file, removed on drop unless
-/// [`AutoRemovedFile::persist_with_same_permission_as`] is called.
+/// A newly created copy of a file, removed on drop unless
+/// [`AutoRemovedFile::persist`] is called.
 #[derive(Debug)]
 pub(super) struct AutoRemovedFile<'a> {
     // Option<File> uses File's niche, so this is zero cost
     inner: Option<File>,
     path: &'a Path,
+    /// The permissions of the source.
+    permissions: Permissions,
     /// The directory `path` is relative to.
     #[cfg(all(feature = "cap-std", any(unix, windows)))]
     dir: Option<&'a cap_std::fs::Dir>,
 }
 
 impl<'a> AutoRemovedFile<'a> {
-    pub fn create_new(path: &'a Path) -> io::Result<Self> {
+    /// Creates the file at `path`, to be filled with the content of `from`.
+    pub fn create_new(from: &File, path: &'a Path) -> io::Result<Self> {
+        let permissions = from.metadata()?.permissions();
+
+        let mut options = File::options();
         // pass O_EXCL to mimic macos behaviour
-        let inner = File::options().write(true).create_new(true).open(path)?;
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(create_mode(&permissions));
 
         Ok(Self {
-            inner: Some(inner),
+            inner: Some(options.open(path)?),
             path,
+            permissions,
             #[cfg(all(feature = "cap-std", any(unix, windows)))]
             dir: None,
         })
@@ -36,18 +48,26 @@ impl<'a> AutoRemovedFile<'a> {
 
     /// Like [`AutoRemovedFile::create_new`], with `path` bounded by `dir`.
     #[cfg(all(feature = "cap-std", any(unix, windows)))]
-    pub fn create_new_in(dir: &'a cap_std::fs::Dir, path: &'a Path) -> io::Result<Self> {
+    pub fn create_new_in(
+        from: &File,
+        dir: &'a cap_std::fs::Dir,
+        path: &'a Path,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        use cap_std::fs::OpenOptionsExt;
+
+        let permissions = from.metadata()?.permissions();
+
+        let mut options = cap_std::fs::OpenOptions::new();
         // pass O_EXCL to mimic macos behaviour
-        let inner = dir
-            .open_with(
-                path,
-                cap_std::fs::OpenOptions::new().write(true).create_new(true),
-            )?
-            .into_std();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(create_mode(&permissions));
 
         Ok(Self {
-            inner: Some(inner),
+            inner: Some(dir.open_with(path, &options)?.into_std()),
             path,
+            permissions,
             dir: Some(dir),
         })
     }
@@ -57,15 +77,25 @@ impl<'a> AutoRemovedFile<'a> {
         self.as_inner_file().as_raw_fd()
     }
 
-    /// Keep the file, giving it the same permissions as `file`.
-    pub fn persist_with_same_permission_as(mut self, file: &File) -> io::Result<()> {
-        let permissions = file.metadata()?.permissions();
-        self.inner.take().unwrap().set_permissions(permissions)
+    /// Keep the file, giving it the same permissions as the source.
+    pub fn persist(mut self) -> io::Result<()> {
+        // Not limited by the umask, unlike the mode the file is created with.
+        self.as_inner_file()
+            .set_permissions(self.permissions.clone())?;
+        self.inner = None;
+        Ok(())
     }
 
     pub fn as_inner_file(&self) -> &File {
         self.inner.as_ref().unwrap()
     }
+}
+
+/// The mode to create a file with, so that nobody who can't read the source can
+/// open the file before [`AutoRemovedFile::persist`] is called.
+#[cfg(unix)]
+fn create_mode(permissions: &Permissions) -> u32 {
+    permissions.mode() & 0o777
 }
 
 #[cfg(unix)]
@@ -98,5 +128,48 @@ impl Drop for AutoRemovedFile<'_> {
                 self.path.display(),
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod test {
+    use super::*;
+    use std::fs;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Create `dest` from a private `src` using `create`, and check that it is
+    /// never readable by others.
+    fn check_private(create: impl FnOnce(&File, &Path) -> io::Result<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src");
+        fs::write(&src_path, b"secret").unwrap();
+        fs::set_permissions(&src_path, Permissions::from_mode(0o600)).unwrap();
+
+        create(&File::open(&src_path).unwrap(), dir.path()).unwrap();
+        assert_eq!(mode(&dir.path().join("dest")), 0o600);
+    }
+
+    #[test]
+    fn create_new_is_private_from_the_start() {
+        check_private(|src, dir| {
+            let path = dir.join("dest");
+            let dest = AutoRemovedFile::create_new(src, &path)?;
+            assert_eq!(mode(&path), 0o600);
+            dest.persist()
+        });
+    }
+
+    #[cfg(feature = "cap-std")]
+    #[test]
+    fn create_new_in_is_private_from_the_start() {
+        check_private(|src, dir| {
+            let cap_dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+            let dest = AutoRemovedFile::create_new_in(src, &cap_dir, Path::new("dest"))?;
+            assert_eq!(mode(&dir.join("dest")), 0o600);
+            dest.persist()
+        });
     }
 }

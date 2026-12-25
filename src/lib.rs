@@ -277,16 +277,14 @@ pub enum ReflinkOutcome {
 /// The copy is made by [`fs::copy`], which also copies timestamps, attributes and alternate data
 /// streams. The reflink does not.
 ///
+/// A reflinked file gets the integrity setting of `from`, see [`reflink`].
+///
 /// ## MacOS / OS X / iOS
 ///
 /// If src names a directory, the directory hierarchy is cloned as if each item was cloned
 /// individually. This method does not provide a fallback for directories, so the fallback will also
 /// fail if reflinking failed. Macos supports reflinking symlinks, which is supported by the
 /// fallback.
-///
-/// ## Windows
-///
-/// A reflinked file gets the integrity setting of `from`, see [`reflink`].
 #[inline(always)]
 pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<ReflinkOutcome> {
     #[cfg_attr(

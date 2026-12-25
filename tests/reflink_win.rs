@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use reflink_copy::{
-    check_reflink_support, reflink, reflink_or_copy, ReflinkBlockBuilder, ReflinkOp, ReflinkSupport,
+    ReflinkBlockBuilder, ReflinkOp, ReflinkSupport, check_reflink_support, reflink, reflink_or_copy,
 };
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -399,20 +399,20 @@ fn test_reflink_block_6gb() -> std::io::Result<()> {
     // The ReFS volume is much smaller than 6GB: on windows-latest, extending
     // a non-sparse file this much fails with "not enough space on the disk".
     set_sparse(&source_file)?;
-    source_file.set_len(data_size as u64)?;
+    source_file.set_len(data_size)?;
     // to make test faster, we don't write anything to the file
     source_file.flush()?;
-    assert_eq!(source_file.metadata()?.len(), data_size as u64);
+    assert_eq!(source_file.metadata()?.len(), data_size);
 
     let mut dest_file = File::create_new(&to)?;
     // A sparse source requires a sparse destination.
     set_sparse(&dest_file)?;
 
-    dest_file.set_len(data_size as u64)?;
+    dest_file.set_len(data_size)?;
     ReflinkBlockBuilder::new(
         &source_file,
         &dest_file,
-        NonZeroU64::new(data_size as u64).unwrap(),
+        NonZeroU64::new(data_size).unwrap(),
     )
     .reflink_block()?;
 
@@ -428,7 +428,7 @@ fn set_sparse(file: &File) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
         Foundation::HANDLE,
-        System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl},
+        System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
     };
 
     let mut bytes_returned = 0u32;
@@ -466,7 +466,7 @@ fn test_reflink_unaligned_file() -> std::io::Result<()> {
         .flat_map(|i| vec![i as u8; CLUSTER_SIZE])
         .collect();
     source_file.write_all(&data)?;
-    source_file.write("+".as_bytes())?;
+    source_file.write_all(b"+")?;
     source_file.flush()?;
     assert_eq!(source_file.metadata()?.len(), data_size);
 
@@ -481,7 +481,7 @@ fn test_reflink_unaligned_file() -> std::io::Result<()> {
     ReflinkBlockBuilder::new(
         &source_file,
         &dest_file,
-        NonZeroU64::new(aligned_data_size as u64).unwrap(),
+        NonZeroU64::new(aligned_data_size).unwrap(),
     )
     .reflink_block()?;
 
@@ -518,9 +518,9 @@ fn test_reflink_source_file() -> std::io::Result<()> {
     ReflinkBlockBuilder::new(
         &source_file,
         &source_file,
-        NonZeroU64::new(data_size as u64).unwrap(),
+        NonZeroU64::new(data_size).unwrap(),
     )
-    .to_offset(data_size as u64)
+    .to_offset(data_size)
     .reflink_block()?;
     source_file.flush()?;
     assert_eq!(source_file.metadata()?.len(), data_size * 2);
@@ -550,7 +550,7 @@ fn test_reflink_block_reverse() -> std::io::Result<()> {
         .map(|i| vec![i as u8; CLUSTER_SIZE])
         .collect();
     for cluster in &data {
-        source_file.write_all(&cluster)?;
+        source_file.write_all(cluster)?;
     }
     source_file.flush()?;
     assert_eq!(source_file.metadata()?.len(), data_size as u64);
@@ -584,9 +584,9 @@ fn test_reflink_block_reverse() -> std::io::Result<()> {
     let mut dest_file = std::fs::OpenOptions::new().read(true).open(&to)?;
 
     let mut buf = vec![0; CLUSTER_SIZE];
-    for i in num_clusters - 1..=0 {
-        dest_file.read(buf.as_mut_slice())?;
-        assert_eq!(buf, data[i as usize]);
+    for cluster in data.iter().rev() {
+        dest_file.read_exact(&mut buf)?;
+        assert_eq!(&buf, cluster);
     }
 
     Ok(())

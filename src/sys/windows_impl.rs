@@ -3,7 +3,6 @@ use crate::ReflinkSupport;
 use std::num::NonZeroU64;
 
 use std::{
-    convert::TryInto,
     ffi::c_void,
     fs::{File, Metadata},
     io,
@@ -20,10 +19,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, MAX_PATH},
     Storage::FileSystem::{
-        GetFileSizeEx, GetVolumeInformationByHandleW, GetVolumeInformationW,
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_ATTRIBUTE_SPARSE_FILE,
+        FILE_ATTRIBUTE_SPARSE_FILE, GetFileSizeEx, GetVolumeInformationByHandleW,
+        GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
     },
     System::{
+        IO::DeviceIoControl,
         Ioctl::{
             DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
             FSCTL_GET_INTEGRITY_INFORMATION, FSCTL_GET_INTEGRITY_INFORMATION_BUFFER,
@@ -31,12 +31,11 @@ use windows_sys::Win32::{
             FSCTL_SET_SPARSE,
         },
         Memory::{
-            CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ,
-            MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+            CreateFileMappingW, FILE_MAP_READ, FlushViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
         },
         SystemInformation::{GetSystemInfo, SYSTEM_INFO},
         SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING,
-        IO::DeviceIoControl,
     },
 };
 
@@ -173,11 +172,9 @@ fn clone_file(src: &File, dest: &File) -> io::Result<()> {
         }
     }
 
-    // file_size must be sufficient to hold the data.
-    // TODO test if the current implementation works:
-    // Later on, we round up the bytes to copy in order to end at a cluster boundary.
-    // This might very well result in us cloning past the file end.
-    // Let's hope windows api sanitizes this, because otherwise a clean implementation is not really possible.
+    // The destination must be large enough to hold the data. The length to clone is rounded up to a
+    // cluster boundary below, so it can go past the end of both files. ReFS allows that within the
+    // last cluster, see `test_reflink_unaligned_file`.
     dest.set_len(src_file_size)?;
 
     // We must end at a cluster boundary

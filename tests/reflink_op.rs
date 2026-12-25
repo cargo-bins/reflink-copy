@@ -1,24 +1,15 @@
 //! Tests for [`ReflinkOp`].
-//!
-//! Set `REFLINK_COPY_TEST_DIR` to a directory on a file system supporting
-//! reflink (e.g. btrfs or XFS on Linux) to require the reflink to succeed,
-//! otherwise failing to reflink because of the file system is tolerated.
+
+mod util;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use reflink_copy::ReflinkOp;
-use tempfile::TempDir;
+use util::test_dir;
 
 const DATA_LEN: usize = 3 * 64 * 1024 + 7;
-
-fn test_dir() -> (TempDir, bool) {
-    match std::env::var_os("REFLINK_COPY_TEST_DIR") {
-        Some(dir) => (tempfile::tempdir_in(dir).unwrap(), true),
-        None => (tempfile::tempdir().unwrap(), false),
-    }
-}
 
 fn data() -> Vec<u8> {
     (0..DATA_LEN).map(|i| (i % 251) as u8).collect()
@@ -334,6 +325,7 @@ fn file_to_path_copies_permissions() {
 mod cap_std_tests {
     use super::*;
     use cap_std::{ambient_authority, fs::Dir};
+    use tempfile::TempDir;
 
     fn open_dir(dir: &TempDir) -> Dir {
         let dir = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();

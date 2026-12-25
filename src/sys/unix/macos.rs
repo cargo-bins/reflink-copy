@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    sys::utility::{copy_to_new, log_fallback},
     ReflinkOutcome,
+    sys::utility::{copy_to_new, log_fallback},
 };
 
 fn cstr(path: &Path) -> io::Result<CString> {

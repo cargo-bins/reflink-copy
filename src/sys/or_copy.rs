@@ -13,7 +13,7 @@ use super::reflink_file as reflink_to_new_file;
 use super::unix::reflink_to_new_file;
 use super::{
     reflink_file, reflink_file_to_path,
-    utility::{is_same_file, log_fallback, AutoRemovedFile},
+    utility::{AutoRemovedFile, is_same_file, log_fallback},
 };
 use crate::ReflinkOutcome;
 

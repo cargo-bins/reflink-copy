@@ -1,9 +1,14 @@
+mod util;
+
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use tempfile::tempdir;
 
-use reflink_copy::{reflink, reflink_or_copy, reflink_or_copy_overwrite, reflink_overwrite};
+use reflink_copy::{
+    ReflinkOutcome, reflink, reflink_or_copy, reflink_or_copy_overwrite, reflink_overwrite,
+};
+use util::test_dir;
 
 #[test]
 fn reflink_file_does_not_exist() {
@@ -101,21 +106,25 @@ fn reflink_existing_dest_results_in_error() {
 
 #[test]
 fn reflink_ok() {
-    let dir = tempdir().unwrap();
+    let (dir, must_succeed) = test_dir();
     let src_file_path = dir.path().join("src.txt");
     let dest_file_path = dir.path().join("dest.txt");
 
     fs::write(&src_file_path, b"this is a test").unwrap();
 
-    let err = reflink(&src_file_path, dest_file_path);
-    println!("{:?}", err);
-    // do not panic for now, CI envs are old and will probably error out
-    // assert_eq!(fs::read(&dest_file_path).unwrap(), b"this is a test");
+    let res = reflink(&src_file_path, &dest_file_path);
+    println!("{:?}", res);
+    assert!(res.is_ok() || !must_succeed);
+    if res.is_ok() {
+        assert_eq!(fs::read(&dest_file_path).unwrap(), b"this is a test");
+    } else {
+        assert!(!dest_file_path.exists());
+    }
 }
 
 #[test]
 fn reflink_ok_permissions() {
-    let dir = tempdir().unwrap();
+    let (dir, must_succeed) = test_dir();
     let src_file_path = dir.path().join("src.txt");
     let dest_file_path = dir.path().join("dest.txt");
 
@@ -127,9 +136,9 @@ fn reflink_ok_permissions() {
 
     let res = reflink(&src_file_path, &dest_file_path);
     println!("{:?}", res);
-    // do not panic for now, CI envs are old and will probably error out
-    // assert_eq!(fs::read(&dest_file_path).unwrap(), b"this is a test");
+    assert!(res.is_ok() || !must_succeed);
     if res.is_ok() {
+        assert_eq!(fs::read(&dest_file_path).unwrap(), b"this is a test");
         let metadata = fs::metadata(dest_file_path).unwrap();
         assert!(metadata.permissions().readonly());
     }
@@ -137,13 +146,14 @@ fn reflink_ok_permissions() {
 
 #[test]
 fn reflink_or_copy_ok() {
-    let tmpdir = tempdir().unwrap();
+    let (tmpdir, must_succeed) = test_dir();
     let input = tmpdir.path().join("in.txt");
     let out = tmpdir.path().join("out.txt");
 
     fs::write(&input, b"hello").unwrap();
 
-    reflink_or_copy(&input, &out).unwrap();
+    let outcome = reflink_or_copy(&input, &out).unwrap();
+    assert!(outcome == ReflinkOutcome::Reflinked || !must_succeed);
 
     assert_eq!(fs::read(&out).unwrap(), b"hello");
 

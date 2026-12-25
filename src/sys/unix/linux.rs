@@ -1,8 +1,8 @@
 use std::{fs, io, path::Path};
 
 use crate::{
-    sys::{reflink_file_to_path_or_copy, utility::AutoRemovedFile},
     ReflinkOutcome,
+    sys::{reflink_file_to_path_or_copy, utility::AutoRemovedFile},
 };
 
 mod ffi {

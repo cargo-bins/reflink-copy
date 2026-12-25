@@ -42,7 +42,8 @@ fn create_test_file(path: &Path) -> std::io::Result<()> {
     }
 
     let mut file = File::create(path)?;
-    file.write_all(&vec![0u8; FILE_SIZE])?;
+    // Not zeros, which a file that is only extended has as well.
+    file.write_all(&vec![1u8; FILE_SIZE])?;
     Ok(())
 }
 
@@ -203,6 +204,27 @@ fn test_reflink_file_on_unsupported_config() -> std::io::Result<()> {
             0
         );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn test_failed_reflink_file_keeps_dest_sparse() -> std::io::Result<()> {
+    let path = make_subfolder(&refs1_dir(), line!())?.join(FILENAME);
+    create_test_file(&path)?;
+
+    let src = File::open(&path)?;
+    let dest = File::options().write(true).open(&path)?;
+    set_sparse(&dest)?;
+    // The ranges overlap.
+    src.reflink(&dest).unwrap_err();
+    drop(dest);
+
+    assert_eq!(fs::read(&path)?, vec![1u8; FILE_SIZE]);
+    assert_ne!(
+        fs::metadata(&path)?.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE,
+        0
+    );
     Ok(())
 }
 

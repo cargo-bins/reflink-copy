@@ -191,14 +191,19 @@ fn reflink_or_copy_src_is_not_a_file() {
     }
 }
 
-/// Create `from` and `to` in a new directory.
-fn overwrite_dir() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
-    let dir = tempdir().unwrap();
+/// Create `from` and `to` in a new [`test_dir`].
+fn overwrite_dir() -> (
+    tempfile::TempDir,
+    bool,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (dir, must_succeed) = test_dir();
     let from = dir.path().join("from");
     let to = dir.path().join("to");
     fs::write(&from, b"new").unwrap();
     fs::write(&to, b"old").unwrap();
-    (dir, from, to)
+    (dir, must_succeed, from, to)
 }
 
 /// Check that no temporary file is left in `dir`.
@@ -211,7 +216,7 @@ fn assert_no_temp(dir: &tempfile::TempDir) {
 
 #[test]
 fn overwrite_existing_dest() {
-    let (dir, from, to) = overwrite_dir();
+    let (dir, must_succeed, from, to) = overwrite_dir();
     let link = dir.path().join("link");
     fs::hard_link(&to, &link).unwrap();
 
@@ -223,15 +228,17 @@ fn overwrite_existing_dest() {
 
     match reflink_overwrite(&from, &link) {
         Ok(()) => assert_eq!(fs::read(&link).unwrap(), b"new"),
-        // The file system may not support reflink.
-        Err(_) => assert_eq!(fs::read(&link).unwrap(), b"old"),
+        Err(err) => {
+            assert!(!must_succeed, "{:?}", err);
+            assert_eq!(fs::read(&link).unwrap(), b"old");
+        }
     }
     assert_no_temp(&dir);
 }
 
 #[test]
 fn overwrite_missing_dest() {
-    let (dir, from, to) = overwrite_dir();
+    let (dir, _, from, to) = overwrite_dir();
     fs::remove_file(&to).unwrap();
 
     reflink_or_copy_overwrite(&from, &to).unwrap();
@@ -241,7 +248,7 @@ fn overwrite_missing_dest() {
 
 #[test]
 fn overwrite_with_itself() {
-    let (dir, from, _) = overwrite_dir();
+    let (dir, _, from, _) = overwrite_dir();
 
     reflink_or_copy_overwrite(&from, &from).unwrap();
     assert_eq!(fs::read(&from).unwrap(), b"new");
@@ -250,7 +257,7 @@ fn overwrite_with_itself() {
 
 #[test]
 fn overwrite_errors() {
-    let (dir, from, to) = overwrite_dir();
+    let (dir, _, from, to) = overwrite_dir();
 
     let err = reflink_or_copy_overwrite(dir.path().join("missing"), &to).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound, "{:?}", err);
@@ -268,7 +275,7 @@ fn overwrite_errors() {
 
 #[test]
 fn overwrite_read_only_dest() {
-    let (dir, from, to) = overwrite_dir();
+    let (dir, _, from, to) = overwrite_dir();
     let mut permissions = fs::metadata(&to).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&to, permissions).unwrap();
@@ -288,7 +295,7 @@ fn overwrite_read_only_dest() {
 #[cfg(unix)]
 #[test]
 fn overwrite_symlink() {
-    let (dir, from, to) = overwrite_dir();
+    let (dir, _, from, to) = overwrite_dir();
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&to, &link).unwrap();
 

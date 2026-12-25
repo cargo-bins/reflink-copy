@@ -2,7 +2,7 @@
 use std::os::unix::io::AsRawFd;
 use std::{fs, io, path::Path};
 
-use crate::sys::utility::{log_fallback, AutoRemovedFile};
+use crate::sys::utility::{AutoRemovedFile, log_fallback};
 
 pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&fs::File::open(from)?, to)

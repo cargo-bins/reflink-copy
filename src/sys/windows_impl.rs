@@ -1,4 +1,4 @@
-use super::utility::{log_fallback, AutoRemovedFile};
+use super::utility::{AutoRemovedFile, log_fallback};
 use crate::ReflinkSupport;
 use std::num::NonZeroU64;
 

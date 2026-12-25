@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
-    fs::{File, remove_file},
+    fs::{File, Metadata, copy, remove_file},
     io,
     path::Path,
 };
@@ -64,12 +64,28 @@ impl<'a> AutoRemovedFile<'a> {
         self.as_inner_file().as_raw_fd()
     }
 
-    /// Keep the file, giving it the same permissions as `file`.
-    pub fn persist_with_same_permission_as(mut self, file: &File) -> io::Result<()> {
+    /// Keep the file, giving it the same permissions as the file with `metadata`.
+    pub fn persist_with_same_permission_as(mut self, metadata: &Metadata) -> io::Result<()> {
         self.as_inner_file()
-            .set_permissions(file.metadata()?.permissions())?;
+            .set_permissions(metadata.permissions())?;
         self.inner = None;
         Ok(())
+    }
+
+    /// Keep the file, replacing it with a copy of the source, whose path is `from`.
+    ///
+    /// Unlike a plain [`copy`] this does not overwrite any other file, since the path is
+    /// already taken by this one.
+    ///
+    /// Only for files from [`AutoRemovedFile::create_new`], [`copy`] can't be bounded by a
+    /// `Dir`.
+    pub fn persist_copy_of(mut self, from: &Path) -> io::Result<u64> {
+        #[cfg(all(feature = "cap-std", any(unix, windows)))]
+        debug_assert!(self.dir.is_none());
+
+        // Close it first, an opened file may not be writable by others on windows.
+        self.inner = None;
+        copy(from, self.path).inspect_err(|_| self.remove())
     }
 
     pub fn as_inner_file(&self) -> &File {
@@ -87,10 +103,14 @@ impl AsFd for AutoRemovedFile<'_> {
 impl Drop for AutoRemovedFile<'_> {
     fn drop(&mut self) {
         // Close it first, an opened file may not be removable on windows.
-        let Some(_) = self.inner.take() else {
-            return;
-        };
+        if self.inner.take().is_some() {
+            self.remove();
+        }
+    }
+}
 
+impl AutoRemovedFile<'_> {
+    fn remove(&self) {
         #[cfg(all(feature = "cap-std", any(unix, windows)))]
         let res = match self.dir {
             Some(dir) => dir.remove_file(self.path),
@@ -103,9 +123,21 @@ impl Drop for AutoRemovedFile<'_> {
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 ?_err,
-                "Failed to remove dest file {} on cleanup (failed to reflink)",
+                "Failed to remove dest file {} on cleanup",
                 self.path.display(),
             );
         }
     }
+}
+
+/// [`copy`] into a new file: fails if `to` exists.
+pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<u64> {
+    // Fail before creating `to` if `from` doesn't exist: both may be the same path.
+    File::open(from)?;
+    AutoRemovedFile::create_new(to)?.persist_copy_of(from)
+}
+
+pub(super) fn log_fallback(_err: &io::Error) {
+    #[cfg(feature = "tracing")]
+    tracing::debug!(?_err, "Failed to reflink, fallback to copy");
 }

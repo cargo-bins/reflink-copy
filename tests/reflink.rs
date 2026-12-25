@@ -156,3 +156,41 @@ fn reflink_or_copy_ok() {
         out.metadata().unwrap().permissions()
     );
 }
+
+#[test]
+fn reflink_or_copy_missing_src_is_not_created() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("missing.txt");
+
+    let err = reflink_or_copy(&path, &path).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!path.exists());
+}
+
+#[test]
+fn reflink_or_copy_existing_dest() {
+    let tmpdir = tempdir().unwrap();
+    let input = tmpdir.path().join("in.txt");
+    let out = tmpdir.path().join("out.txt");
+
+    fs::write(&input, b"new").unwrap();
+    fs::write(&out, b"old").unwrap();
+
+    let err = reflink_or_copy(&input, &out).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{:?}", err);
+    assert_eq!(fs::read(&out).unwrap(), b"old");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reflink_or_copy_src_is_not_a_file() {
+    let tmpdir = tempdir().unwrap();
+    let out = tmpdir.path().join("out");
+
+    // Copying /dev/zero would never end.
+    for input in [tmpdir.path(), Path::new("/dev/zero")] {
+        let err = reflink_or_copy(input, &out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{:?}", err);
+        assert!(!out.exists());
+    }
+}

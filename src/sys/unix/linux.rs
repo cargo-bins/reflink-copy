@@ -2,10 +2,35 @@
 use std::os::unix::io::AsRawFd;
 use std::{fs, io, path::Path};
 
-use crate::sys::utility::AutoRemovedFile;
+use crate::sys::utility::{AutoRemovedFile, log_fallback};
 
 pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&fs::File::open(from)?, to)
+}
+
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+    let from = &fs::File::open(from)?;
+    let metadata = from.metadata()?;
+    // pass O_EXCL to mimic macos behaviour
+    let dest = AutoRemovedFile::create_new(to)?;
+
+    // Whatever the error is, a copy may still work: restricted systems such as
+    // containers and Android can return e.g. EPERM or EACCES for the ioctl.
+    let copied = match rustix::fs::ioctl_ficlone(&dest, from) {
+        Ok(()) => None,
+        // Something is wrong with the disk or the kernel, and a copy could hide
+        // that by silently writing bad data, see <https://bugs.gnu.org/60489>.
+        Err(err @ rustix::io::Errno::IO) => return Err(err.into()),
+        // E.g. a directory, or a device which could be read forever.
+        Err(err) if !metadata.is_file() => return Err(err.into()),
+        Err(err) => {
+            log_fallback(&err.into());
+            Some(io::copy(&mut &*from, &mut dest.as_inner_file())?)
+        }
+    };
+
+    dest.persist_with_same_permission_as(&metadata)?;
+    Ok(copied)
 }
 
 pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {
@@ -13,7 +38,7 @@ pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {
     let dest = AutoRemovedFile::create_new(to)?;
     rustix::fs::ioctl_ficlone(&dest, from)?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&from.metadata()?)
 }
 
 #[cfg(feature = "cap-std")]
@@ -22,7 +47,7 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
     let dest = AutoRemovedFile::create_new_in(dir, to)?;
     rustix::fs::ioctl_ficlone(&dest, from)?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&from.metadata()?)
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {

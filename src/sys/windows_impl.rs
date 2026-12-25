@@ -1,10 +1,10 @@
-use super::utility::AutoRemovedFile;
+use super::utility::{AutoRemovedFile, log_fallback};
 use crate::ReflinkSupport;
 use std::num::NonZeroU64;
 
 use std::{
     ffi::c_void,
-    fs::File,
+    fs::{File, Metadata},
     io,
     mem::{self, MaybeUninit},
     os::windows::{
@@ -52,19 +52,37 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&File::open(from)?, to)
 }
 
-pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+    let from_file = File::open(from)?;
+    let metadata = from_file.metadata()?;
     let dest = AutoRemovedFile::create_new(to)?;
-    reflink_file(from, dest.as_inner_file())?;
 
-    dest.persist_with_same_permission_as(from)
+    match reflink_file_with_metadata(&from_file, &metadata, dest.as_inner_file()) {
+        Ok(()) => dest
+            .persist_with_same_permission_as(&metadata)
+            .map(|()| None),
+        Err(err) => {
+            log_fallback(&err);
+            dest.persist_copy_of(from).map(Some)
+        }
+    }
+}
+
+pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {
+    let metadata = from.metadata()?;
+    let dest = AutoRemovedFile::create_new(to)?;
+    reflink_file_with_metadata(from, &metadata, dest.as_inner_file())?;
+
+    dest.persist_with_same_permission_as(&metadata)
 }
 
 #[cfg(feature = "cap-std")]
 pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
+    let metadata = from.metadata()?;
     let dest = AutoRemovedFile::create_new_in(dir, to)?;
-    reflink_file(from, dest.as_inner_file())?;
+    reflink_file_with_metadata(from, &metadata, dest.as_inner_file())?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&metadata)
 }
 
 /// Reflink the whole content of `src` into `dest`.
@@ -73,10 +91,66 @@ pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io
 /// length of `src`. It must also be opened for reading if its integrity
 /// setting differs from that of `src`.
 pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
+    reflink_file_with_metadata(src, &src.metadata()?, dest)
+}
+
+/// [`reflink_file`] for callers which already have the metadata of `src`.
+fn reflink_file_with_metadata(src: &File, src_metadata: &Metadata, dest: &File) -> io::Result<()> {
+    // `dest` is not touched if this fails.
+    check_volumes(src, dest)?;
+    let dest_is_sparse = dest.metadata().is_ok_and(|m| is_sparse(&m));
+
+    clone_file(src, src_metadata, dest).inspect_err(|_| {
+        // Best effort: don't leave `dest` sparse if it was not.
+        if !dest_is_sparse {
+            let _ = dest.unset_sparse();
+        }
+    })
+}
+
+/// Fails if `src` is known to be on a file system without block cloning, such
+/// as NTFS, or on another volume than `dest`.
+fn check_volumes(src: &File, dest: &File) -> io::Result<()> {
+    // If the volume cannot be queried, e.g. on a network share, let the clone
+    // itself fail.
+    let Ok((src_serial, src_flags)) = volume_information(src) else {
+        return Ok(());
+    };
+    if src_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+
+    match volume_information(dest) {
+        Ok((dest_serial, _)) if dest_serial != src_serial => {
+            Err(io::ErrorKind::CrossesDevices.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Returns the serial number and the `FileSystemFlags` of the volume `file` is on.
+fn volume_information(file: &File) -> io::Result<(u32, u32)> {
+    let mut serial = 0;
+    let mut flags = 0;
+    cvt(unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle() as HANDLE,
+            ptr::null_mut(),
+            0,
+            &mut serial,
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        )
+    })?;
+    Ok((serial, flags))
+}
+
+fn clone_file(src: &File, src_metadata: &Metadata, dest: &File) -> io::Result<()> {
     // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
-    let src_metadata = src.metadata()?;
     let src_file_size = src_metadata.file_size();
-    let src_is_sparse = (src_metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE) != 0;
+    let src_is_sparse = is_sparse(src_metadata);
 
     // Set the destination to be sparse while we clone.
     // Important to avoid allocating zero-backed real storage when cloning
@@ -84,9 +158,9 @@ pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
     dest.set_sparse()?;
 
     let src_integrity_info = src.get_integrity_information()?;
-    let cluster_size: i64 = src_integrity_info.ClusterSizeInBytes.into();
-    if cluster_size != 0 {
-        if cluster_size != 4 * 1024 && cluster_size != 64 * 1024 {
+    let cluster_size = NonZeroU64::new(src_integrity_info.ClusterSizeInBytes.into());
+    if let Some(cluster_size) = cluster_size {
+        if !matches!(cluster_size.get(), 0x1000 | 0x10000) {
             return Err(io::Error::other(
                 "Cluster size of source must either be 4K or 64K (restricted by ReFS)",
             ));
@@ -115,26 +189,17 @@ pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
     dest.set_len(src_file_size)?;
 
     // We must end at a cluster boundary
-    let total_copy_len: i64 = {
-        if cluster_size == 0 {
-            src_file_size.try_into().unwrap()
-        } else {
-            // Round to the next cluster size
-            round_up(src_file_size.try_into().unwrap(), cluster_size)
-        }
+    let total_copy_len = match cluster_size {
+        Some(cluster_size) => src_file_size.next_multiple_of(cluster_size.get()),
+        None => src_file_size,
     };
 
-    let cluster_size = if cluster_size != 0 {
-        Some(NonZeroU64::new(cluster_size as u64).unwrap())
-    } else {
-        None
-    };
     reflink_block(
         src.as_handle(),
         0,
         dest.as_handle(),
         0,
-        total_copy_len as u64,
+        total_copy_len,
         cluster_size,
     )?;
     if !src_is_sparse {
@@ -142,6 +207,10 @@ pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn is_sparse(metadata: &Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0
 }
 
 /// Additional functionality for windows files, needed for reflink
@@ -153,11 +222,6 @@ trait FileExt {
         &self,
         integrity_info: &mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
     ) -> io::Result<()>;
-    #[expect(dead_code)]
-    fn is_block_cloning_supported(&self) -> io::Result<bool>;
-
-    #[expect(dead_code)]
-    fn as_win32_handle(&self) -> HANDLE;
 }
 
 impl FileExt for File {
@@ -194,68 +258,6 @@ impl FileExt for File {
             )
         }
     }
-
-    fn is_block_cloning_supported(&self) -> io::Result<bool> {
-        let mut flags = 0u32;
-        cvt(unsafe {
-            GetVolumeInformationByHandleW(
-                self.as_win32_handle(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut flags,
-                ptr::null_mut(),
-                0,
-            )
-        })?;
-        Ok((flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0)
-    }
-
-    fn as_win32_handle(&self) -> HANDLE {
-        self.as_raw_handle() as HANDLE
-    }
-}
-
-impl FileExt for AutoRemovedFile<'_> {
-    fn set_sparse(&self) -> io::Result<()> {
-        self.as_inner_file().set_sparse()
-    }
-
-    fn unset_sparse(&self) -> io::Result<()> {
-        self.as_inner_file().unset_sparse()
-    }
-
-    fn get_integrity_information(&self) -> io::Result<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER> {
-        self.as_inner_file().get_integrity_information()
-    }
-
-    fn set_integrity_information(
-        &self,
-        integrity_info: &mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
-    ) -> io::Result<()> {
-        self.as_inner_file()
-            .set_integrity_information(integrity_info)
-    }
-
-    fn is_block_cloning_supported(&self) -> io::Result<bool> {
-        self.as_inner_file().is_block_cloning_supported()
-    }
-
-    fn as_win32_handle(&self) -> HANDLE {
-        self.as_inner_file().as_win32_handle()
-    }
-}
-
-/// Rounds `num_to_round` to the next multiple of `multiple`
-///
-/// # Precondition
-///  - `multiple` > 0
-///  - `mutliple` is a power of 2
-fn round_up(num_to_round: i64, multiple: i64) -> i64 {
-    debug_assert!(multiple > 0);
-    debug_assert_eq!((multiple & (multiple - 1)), 0);
-    (num_to_round + multiple - 1) & -multiple
 }
 
 /// Checks whether reflink is supported on the filesystem for the specified source and target paths.
@@ -592,30 +594,6 @@ mod test {
         Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
         System::Ioctl::{CHECKSUM_TYPE_CRC32, CHECKSUM_TYPE_NONE},
     };
-
-    #[test]
-    fn test_round_up() {
-        assert_eq!(round_up(0, 2), 0);
-        assert_eq!(round_up(1, 2), 2);
-        assert_eq!(round_up(2, 2), 2);
-
-        assert_eq!(round_up(15, 8), 16);
-        assert_eq!(round_up(17, 8), 24);
-
-        assert_eq!(round_up(100000, 4096), 102400);
-        assert_eq!(round_up(100000, 65536), 131072);
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_invalid_multiple_zero() {
-        round_up(10, 0);
-    }
-    #[test]
-    #[should_panic]
-    fn test_invalid_multiple_non_power_of_two() {
-        round_up(10, 3);
-    }
 
     #[test]
     fn test_get_volume_path_is_same() -> io::Result<()> {

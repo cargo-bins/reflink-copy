@@ -240,16 +240,23 @@ pub fn reflink_file_to_dir(
 ///
 /// # Implementation details per platform
 ///
+/// ## Linux / Android
+///
+/// The copy only has the content and the permissions of the source, like the reflink.
+///
+/// ## Windows
+///
+/// The copy is made by [`fs::copy`], which also copies timestamps, attributes and alternate data
+/// streams. The reflink does not.
+///
+/// A reflinked file gets the integrity setting of `from`, see [`reflink`].
+///
 /// ## MacOS / OS X / iOS
 ///
 /// If src names a directory, the directory hierarchy is cloned as if each item was cloned
 /// individually. This method does not provide a fallback for directories, so the fallback will also
 /// fail if reflinking failed. Macos supports reflinking symlinks, which is supported by the
 /// fallback.
-///
-/// ## Windows
-///
-/// A reflinked file gets the integrity setting of `from`, see [`reflink`].
 #[inline(always)]
 pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<Option<u64>> {
     #[cfg_attr(
@@ -257,36 +264,19 @@ pub fn reflink_or_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Resu
         tracing_attributes::instrument(name = "reflink_or_copy")
     )]
     fn inner(from: &Path, to: &Path) -> io::Result<Option<u64>> {
-        if let Err(err) = sys::reflink(from, to) {
-            match err.kind() {
-                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => {
-                    return Err(err);
-                }
-                _ => {}
-            }
-
-            #[cfg(feature = "tracing")]
-            tracing::warn!(?err, "Failed to reflink, fallback to fs::copy");
-
-            fs::copy(from, to).map(Some).map_err(|err| {
-                // Both regular files and symlinks to regular files can be copied, so unlike
-                // `reflink` we don't want to report invalid input on both files and symlinks
-                if from.is_file() {
-                    err
-                } else {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("the source path is not an existing regular file: {}", err),
-                    )
-                }
-            })
-        } else {
-            Ok(None)
-        }
+        sys::reflink_or_copy(from, to).map_err(|err| match err.kind() {
+            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => err,
+            _ if from.is_file() => err,
+            _ => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the source path is not an existing regular file: {}", err),
+            ),
+        })
     }
 
     inner(from.as_ref(), to.as_ref())
 }
+
 /// Checks whether reflink is supported on the filesystem for the specified source and target paths.
 ///
 /// This function verifies that both paths are on the same volume and that the filesystem supports

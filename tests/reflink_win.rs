@@ -3,10 +3,12 @@
 use reflink_copy::{
     ReflinkBlockBuilder, ReflinkOp, ReflinkSupport, check_reflink_support, reflink, reflink_or_copy,
 };
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroU64;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
 
 const FILE_SIZE: usize = 256 * 1024;
 const FILENAME: &str = "test_file.dat";
@@ -39,7 +41,8 @@ fn create_test_file(path: &Path) -> std::io::Result<()> {
     }
 
     let mut file = File::create(path)?;
-    file.write_all(&vec![0u8; FILE_SIZE])?;
+    // Not zeros, which a file that is only extended has as well.
+    file.write_all(&vec![1u8; FILE_SIZE])?;
     Ok(())
 }
 
@@ -134,11 +137,14 @@ fn test_reflink_or_copy_on_supported_config() -> std::io::Result<()> {
 #[test]
 #[ignore]
 fn test_reflink_or_copy_on_unsupported_config() -> std::io::Result<()> {
-    let from = make_subfolder(&refs1_dir(), line!())?;
-    let to = make_subfolder(&refs2_dir(), line!())?;
-    create_test_file(&from.join(FILENAME))?;
-    let result = reflink_or_copy(from.join(FILENAME), to.join(FILENAME))?;
-    assert_eq!(result, Some(FILE_SIZE as u64));
+    for (from, to) in [(refs1_dir(), refs2_dir()), (ntfs_dir(), ntfs_dir())] {
+        let from = make_subfolder(&from, line!())?.join(FILENAME);
+        let to = make_subfolder(&to, line!())?.join(FILENAME);
+        create_test_file(&from)?;
+        let result = reflink_or_copy(&from, &to)?;
+        assert_eq!(result, Some(FILE_SIZE as u64));
+        compare_files_eq(&from, &to)?;
+    }
     Ok(())
 }
 
@@ -175,13 +181,49 @@ fn test_reflink_file_to_path_on_supported_config() -> std::io::Result<()> {
 #[test]
 #[ignore]
 fn test_reflink_file_on_unsupported_config() -> std::io::Result<()> {
-    let from = make_subfolder(&refs1_dir(), line!())?.join(FILENAME);
-    let to = make_subfolder(&refs2_dir(), line!())?.join(FILENAME);
-    create_test_file(&from)?;
+    for (from, to, kind) in [
+        (refs1_dir(), refs2_dir(), ErrorKind::CrossesDevices),
+        (ntfs_dir(), ntfs_dir(), ErrorKind::Unsupported),
+    ] {
+        let from = make_subfolder(&from, line!())?.join(FILENAME);
+        let to = make_subfolder(&to, line!())?.join(FILENAME);
+        create_test_file(&from)?;
+        fs::write(&to, b"old")?;
 
-    let src = File::open(&from)?;
-    let dest = File::create_new(&to)?;
-    let _ = src.reflink(&dest).unwrap_err();
+        let src = File::open(&from)?;
+        let dest = File::options().write(true).open(&to)?;
+        let err = src.reflink(&dest).unwrap_err();
+        assert_eq!(err.kind(), kind, "{err:?}");
+        drop(dest);
+
+        // The destination is untouched.
+        assert_eq!(fs::read(&to)?, b"old");
+        assert_eq!(
+            fs::metadata(&to)?.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn test_failed_reflink_file_keeps_dest_sparse() -> std::io::Result<()> {
+    let path = make_subfolder(&refs1_dir(), line!())?.join(FILENAME);
+    create_test_file(&path)?;
+
+    let src = File::open(&path)?;
+    let dest = File::options().write(true).open(&path)?;
+    set_sparse(&dest)?;
+    // The ranges overlap.
+    src.reflink(&dest).unwrap_err();
+    drop(dest);
+
+    assert_eq!(fs::read(&path)?, vec![1u8; FILE_SIZE]);
+    assert_ne!(
+        fs::metadata(&path)?.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE,
+        0
+    );
     Ok(())
 }
 

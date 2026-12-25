@@ -6,6 +6,8 @@ use std::{
     path::Path,
 };
 
+use crate::sys::utility::{copy_to_new, log_fallback};
+
 fn cstr(path: &Path) -> io::Result<CString> {
     Ok(CString::new(path.as_os_str().as_bytes())?)
 }
@@ -54,6 +56,26 @@ mod ffi {
 
 pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     ffi::clonefile(&cstr(from)?, &cstr(to)?)
+}
+
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+    match reflink(from, to) {
+        Ok(()) => Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            Err(err)
+        }
+        Err(err) => {
+            log_fallback(&err);
+            copy_to_new(from, to).map(Some)
+        }
+    }
 }
 
 pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {

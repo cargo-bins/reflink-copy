@@ -70,7 +70,8 @@ pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io
 /// Reflink the whole content of `src` into `dest`.
 ///
 /// `dest` must be opened for writing, and is truncated / extended to the
-/// length of `src`.
+/// length of `src`. It must also be opened for reading if its integrity
+/// setting differs from that of `src`.
 pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
     // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
     let src_metadata = src.metadata()?;
@@ -90,19 +91,20 @@ pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
                 "Cluster size of source must either be 4K or 64K (restricted by ReFS)",
             ));
         }
-        // Copy over integrity information. Not sure if this is required.
+        // ReFS only clones between files with the same integrity setting, and a
+        // new file inherits the setting of its directory.
         let mut dest_integrity_info = FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
             ChecksumAlgorithm: src_integrity_info.ChecksumAlgorithm,
             Reserved: src_integrity_info.Reserved,
             Flags: src_integrity_info.Flags,
         };
 
-        // ignore the error if it fails, the clone will still work
+        // Ignore the error, the clone still works if the settings already match.
         if let Err(_e) = dest.set_integrity_information(&mut dest_integrity_info) {
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 ?_e,
-                "Failed to set integrity information (probably on DevDriver), but the clone still works"
+                "Failed to set integrity information, the clone fails if it differs from the source"
             );
         }
     }
@@ -585,6 +587,11 @@ unsafe fn device_io_control<I, O>(
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::{
+        Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+        System::Ioctl::{CHECKSUM_TYPE_CRC32, CHECKSUM_TYPE_NONE},
+    };
 
     #[test]
     fn test_round_up() {
@@ -666,5 +673,94 @@ mod test {
         // Starts past the end of the file.
         flush_source(file, 2 * len, 4096)?;
         Ok(())
+    }
+
+    fn set_integrity(file: &File, checksum: u32) -> io::Result<()> {
+        file.set_integrity_information(&mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
+            ChecksumAlgorithm: checksum as u16,
+            Reserved: 0,
+            Flags: 0,
+        })
+    }
+
+    fn integrity(path: &Path) -> io::Result<u32> {
+        let info = File::open(path)?.get_integrity_information()?;
+        Ok(info.ChecksumAlgorithm.into())
+    }
+
+    /// Clones a file with `src_checksum` to a folder whose new files inherit `folder_checksum`.
+    fn check_integrity_is_copied(src_checksum: u32, folder_checksum: u32) -> io::Result<()> {
+        const DATA: &[u8] = &[1; 100_000];
+
+        // Set up in build.yml
+        let refs = std::env::var_os("RUNNER_TEMP").expect("RUNNER_TEMP is not set");
+        let dir = tempfile::tempdir_in(Path::new(&refs).join("refs1"))?;
+
+        let src_path = dir.path().join("src");
+        let mut src = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&src_path)?;
+        set_integrity(&src, src_checksum)?;
+        src.write_all(DATA)?;
+        drop(src);
+        assert_eq!(integrity(&src_path)?, src_checksum);
+
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let folder_handle = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&folder)?;
+        set_integrity(&folder_handle, folder_checksum)?;
+
+        let check = |dest: &Path| {
+            assert_eq!(integrity(dest)?, src_checksum);
+            assert!(std::fs::read(dest)? == DATA);
+            io::Result::Ok(())
+        };
+
+        let dest = folder.join("reflink");
+        crate::reflink(&src_path, &dest)?;
+        check(&dest)?;
+
+        let dest = folder.join("reflink_or_copy");
+        assert_eq!(crate::reflink_or_copy(&src_path, &dest)?, None);
+        check(&dest)?;
+
+        #[cfg(feature = "cap-std")]
+        {
+            let dir = cap_std::fs::Dir::open_ambient_dir(&folder, cap_std::ambient_authority())?;
+            crate::reflink_file_to_dir(&File::open(&src_path)?, &dir, "reflink_file_to_dir")?;
+            check(&folder.join("reflink_file_to_dir"))?;
+        }
+
+        // `reflink_file` also replaces a file that already has data.
+        for (name, old_data) in [("empty", &[][..]), ("longer", &[2; 300_000])] {
+            let dest_path = folder.join(name);
+            std::fs::write(&dest_path, old_data)?;
+            assert_eq!(integrity(&dest_path)?, folder_checksum);
+
+            let dest = File::options().read(true).write(true).open(&dest_path)?;
+            crate::reflink_file(&File::open(&src_path)?, &dest)?;
+            drop(dest);
+            check(&dest_path)?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore]
+    fn test_reflink_to_folder_without_integrity() -> io::Result<()> {
+        check_integrity_is_copied(CHECKSUM_TYPE_CRC32, CHECKSUM_TYPE_NONE)
+    }
+
+    #[test]
+    #[ignore]
+    fn test_reflink_to_folder_with_integrity() -> io::Result<()> {
+        check_integrity_is_copied(CHECKSUM_TYPE_NONE, CHECKSUM_TYPE_CRC32)
     }
 }

@@ -9,8 +9,17 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
-/// Windows denies `FSCTL_SET_INTEGRITY_INFORMATION` on a handle that cannot read.
-const NEEDS_READ: bool = cfg!(windows);
+/// Sets how to open a newly created file, for the `OpenOptions` of both `std` and `cap_std`.
+macro_rules! create_new_options {
+    ($options:expr) => {
+        $options
+            // Windows denies `FSCTL_SET_INTEGRITY_INFORMATION` on a handle that cannot read.
+            .read(cfg!(windows))
+            .write(true)
+            // pass O_EXCL to mimic macos behaviour
+            .create_new(true)
+    };
+}
 
 /// A newly created file, removed on drop unless
 /// [`AutoRemovedFile::persist_with_same_permission_as`] is called.
@@ -26,12 +35,7 @@ pub(super) struct AutoRemovedFile<'a> {
 
 impl<'a> AutoRemovedFile<'a> {
     pub fn create_new(path: &'a Path) -> io::Result<Self> {
-        // pass O_EXCL to mimic macos behaviour
-        let inner = File::options()
-            .read(NEEDS_READ)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let inner = create_new_options!(File::options()).open(path)?;
 
         Ok(Self {
             inner: Some(inner),
@@ -44,15 +48,8 @@ impl<'a> AutoRemovedFile<'a> {
     /// Like [`AutoRemovedFile::create_new`], with `path` bounded by `dir`.
     #[cfg(all(feature = "cap-std", any(unix, windows)))]
     pub fn create_new_in(dir: &'a cap_std::fs::Dir, path: &'a Path) -> io::Result<Self> {
-        // pass O_EXCL to mimic macos behaviour
         let inner = dir
-            .open_with(
-                path,
-                cap_std::fs::OpenOptions::new()
-                    .read(NEEDS_READ)
-                    .write(true)
-                    .create_new(true),
-            )?
+            .open_with(path, create_new_options!(cap_std::fs::OpenOptions::new()))?
             .into_std();
 
         Ok(Self {

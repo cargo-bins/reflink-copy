@@ -13,27 +13,17 @@ fn cstr(path: &Path) -> io::Result<CString> {
 }
 
 mod ffi {
+    use crate::sys::utility::cvt;
     use std::{
         ffi::CStr,
         io,
-        os::{
-            raw::c_int,
-            unix::io::{AsRawFd, BorrowedFd},
-        },
+        os::unix::io::{AsRawFd, BorrowedFd},
     };
 
     // Not in libc.
     // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/clonefile.h
     // const CLONE_NOFOLLOW: u32 = 0x0001;
     const CLONE_NOOWNERCOPY: u32 = 0x0002;
-
-    fn cvt(ret: c_int) -> io::Result<()> {
-        if ret == -1 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
 
     /// Clone `src` into a new file `dest`.
     pub fn clonefile(src: &CStr, dest: &CStr) -> io::Result<()> {

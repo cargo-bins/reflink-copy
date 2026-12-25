@@ -1,6 +1,5 @@
 cfg_select! {
-    // ioctl_ficlone / FICLONERANGE are not available on SPARC platforms
-    all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "sparc", target_arch = "sparc64"))) => {
+    any(target_os = "linux", target_os = "android") => {
         mod linux;
         pub use linux::{reflink, reflink_file, reflink_file_to_path, reflink_or_copy};
         #[cfg(feature = "cap-std")]

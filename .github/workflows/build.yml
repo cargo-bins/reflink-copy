@@ -175,6 +175,7 @@ jobs:
         target:
           - aarch64-linux-android
           - armv7-linux-androideabi
+          - sparc64-unknown-linux-gnu
           - aarch64-apple-darwin
           - x86_64-apple-darwin
           - aarch64-apple-ios

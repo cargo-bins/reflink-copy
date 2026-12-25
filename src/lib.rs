@@ -8,7 +8,7 @@
 //! - [`reflink_file`], [`reflink_file_to_path`] and `reflink_file_to_dir` (feature `cap-std`) take
 //!   an opened source file. [`reflink_file`] is not supported on macOS and the other Apple platforms.
 //! - [`ReflinkOp`] is one trait for all of the above, except [`reflink_or_copy`].
-//! - [`ReflinkBlockBuilder`] reflinks a part of a file, on Linux and Windows only.
+//! - [`ReflinkBlockBuilder`] reflinks a part of a file, on Linux, Android and Windows only.
 //! - [`check_reflink_support`] checks whether two paths can be reflinked, on Windows only.
 //!
 //! At the moment Linux, Android, macOS, iOS, tvOS, watchOS and Windows are supported. On other

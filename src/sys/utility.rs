@@ -137,6 +137,16 @@ pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<u64> {
     AutoRemovedFile::create_new(to)?.persist_copy_of(from)
 }
 
+/// Converts the return value of a libc function into [`io::Result`].
+#[cfg(unix)]
+pub(super) fn cvt(ret: std::os::raw::c_int) -> io::Result<()> {
+    if ret == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) fn log_fallback(_err: &io::Error) {
     #[cfg(feature = "tracing")]
     tracing::debug!(?_err, "Failed to reflink, fallback to copy");

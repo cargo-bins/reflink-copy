@@ -1,4 +1,4 @@
-use super::utility::AutoRemovedFile;
+use super::utility::{log_fallback, AutoRemovedFile};
 use crate::ReflinkSupport;
 use std::num::NonZeroU64;
 
@@ -53,6 +53,19 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&File::open(from)?, to)
 }
 
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+    let from_file = File::open(from)?;
+    let dest = AutoRemovedFile::create_new(&from_file, to)?;
+
+    match reflink_file(&from_file, dest.as_inner_file()) {
+        Ok(()) => dest.persist().map(|()| None),
+        Err(err) => {
+            log_fallback(&err);
+            dest.persist_copy_of(from).map(Some)
+        }
+    }
+}
+
 pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {
     let dest = AutoRemovedFile::create_new(from, to)?;
     reflink_file(from, dest.as_inner_file())?;
@@ -73,6 +86,55 @@ pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io
 /// `dest` must be opened for writing, and is truncated / extended to the
 /// length of `src`.
 pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
+    // `dest` is not touched if this fails.
+    check_volumes(src, dest)?;
+
+    clone_file(src, dest).inspect_err(|_| {
+        // Best effort: don't leave `dest` sparse.
+        let _ = dest.unset_sparse();
+    })
+}
+
+/// Fails if `src` is known to be on a file system without block cloning, such
+/// as NTFS, or on another volume than `dest`.
+fn check_volumes(src: &File, dest: &File) -> io::Result<()> {
+    // If the volume cannot be queried, e.g. on a network share, let the clone
+    // itself fail.
+    let Ok((src_serial, src_flags)) = volume_information(src) else {
+        return Ok(());
+    };
+    if src_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+
+    match volume_information(dest) {
+        Ok((dest_serial, _)) if dest_serial != src_serial => {
+            Err(io::ErrorKind::CrossesDevices.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Returns the serial number and the `FileSystemFlags` of the volume `file` is on.
+fn volume_information(file: &File) -> io::Result<(u32, u32)> {
+    let mut serial = 0;
+    let mut flags = 0;
+    cvt(unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle() as HANDLE,
+            ptr::null_mut(),
+            0,
+            &mut serial,
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        )
+    })?;
+    Ok((serial, flags))
+}
+
+fn clone_file(src: &File, dest: &File) -> io::Result<()> {
     // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
     let src_metadata = src.metadata()?;
     let src_file_size = src_metadata.file_size();
@@ -155,9 +217,6 @@ trait FileExt {
         &self,
         integrity_info: &mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
     ) -> io::Result<()>;
-    fn is_block_cloning_supported(&self) -> io::Result<bool>;
-
-    fn as_win32_handle(&self) -> HANDLE;
 }
 
 impl FileExt for File {
@@ -193,57 +252,6 @@ impl FileExt for File {
                 integrity_info,
             )
         }
-    }
-
-    fn is_block_cloning_supported(&self) -> io::Result<bool> {
-        let mut flags = 0u32;
-        cvt(unsafe {
-            GetVolumeInformationByHandleW(
-                self.as_win32_handle(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut flags,
-                ptr::null_mut(),
-                0,
-            )
-        })?;
-        Ok((flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0)
-    }
-
-    fn as_win32_handle(&self) -> HANDLE {
-        self.as_raw_handle() as HANDLE
-    }
-}
-
-impl FileExt for AutoRemovedFile<'_> {
-    fn set_sparse(&self) -> io::Result<()> {
-        self.as_inner_file().set_sparse()
-    }
-
-    fn unset_sparse(&self) -> io::Result<()> {
-        self.as_inner_file().unset_sparse()
-    }
-
-    fn get_integrity_information(&self) -> io::Result<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER> {
-        self.as_inner_file().get_integrity_information()
-    }
-
-    fn set_integrity_information(
-        &self,
-        integrity_info: &mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
-    ) -> io::Result<()> {
-        self.as_inner_file()
-            .set_integrity_information(integrity_info)
-    }
-
-    fn is_block_cloning_supported(&self) -> io::Result<bool> {
-        self.as_inner_file().is_block_cloning_supported()
-    }
-
-    fn as_win32_handle(&self) -> HANDLE {
-        self.as_inner_file().as_win32_handle()
     }
 }
 

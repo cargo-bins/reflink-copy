@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
-    fs::{remove_file, File, Permissions},
+    fs::{self, File, Permissions},
     io,
     path::Path,
 };
@@ -86,9 +86,48 @@ impl<'a> AutoRemovedFile<'a> {
         Ok(())
     }
 
+    /// Keep the file, replacing it with a copy of the source, whose path is `from`.
+    ///
+    /// Unlike a plain [`fs::copy`] this does not overwrite any other file, since the path is
+    /// already taken by this one.
+    pub fn persist_copy_of(mut self, from: &Path) -> io::Result<u64> {
+        // Close it first, an opened file may not be writable by others on windows.
+        self.inner = None;
+        fs::copy(from, self.path).inspect_err(|_| self.remove())
+    }
+
     pub fn as_inner_file(&self) -> &File {
         self.inner.as_ref().unwrap()
     }
+
+    fn remove(&self) {
+        #[cfg(all(feature = "cap-std", any(unix, windows)))]
+        let res = match self.dir {
+            Some(dir) => dir.remove_file(self.path),
+            None => fs::remove_file(self.path),
+        };
+        #[cfg(not(all(feature = "cap-std", any(unix, windows))))]
+        let res = fs::remove_file(self.path);
+
+        if let Err(_err) = res {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                ?_err,
+                "Failed to remove dest file {} on cleanup",
+                self.path.display(),
+            );
+        }
+    }
+}
+
+/// [`fs::copy`] into a new file: fails if `to` exists.
+pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<u64> {
+    AutoRemovedFile::create_new(&File::open(from)?, to)?.persist_copy_of(from)
+}
+
+pub(super) fn log_fallback(_err: &io::Error) {
+    #[cfg(feature = "tracing")]
+    tracing::debug!(?_err, "Failed to reflink, fallback to copy");
 }
 
 /// The mode to create a file with, so that nobody who can't read the source can
@@ -108,25 +147,8 @@ impl AsFd for AutoRemovedFile<'_> {
 impl Drop for AutoRemovedFile<'_> {
     fn drop(&mut self) {
         // Close it first, an opened file may not be removable on windows.
-        let Some(_) = self.inner.take() else {
-            return;
-        };
-
-        #[cfg(all(feature = "cap-std", any(unix, windows)))]
-        let res = match self.dir {
-            Some(dir) => dir.remove_file(self.path),
-            None => remove_file(self.path),
-        };
-        #[cfg(not(all(feature = "cap-std", any(unix, windows))))]
-        let res = remove_file(self.path);
-
-        if let Err(_err) = res {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                ?_err,
-                "Failed to remove dest file {} on cleanup (failed to reflink)",
-                self.path.display(),
-            );
+        if self.inner.take().is_some() {
+            self.remove();
         }
     }
 }
@@ -134,7 +156,6 @@ impl Drop for AutoRemovedFile<'_> {
 #[cfg(all(test, unix))]
 mod test {
     use super::*;
-    use std::fs;
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777

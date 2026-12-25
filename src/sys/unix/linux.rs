@@ -2,10 +2,33 @@ use std::convert::TryInto;
 use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 use std::{fs, io, path::Path};
 
-use crate::sys::utility::AutoRemovedFile;
+use crate::sys::utility::{log_fallback, AutoRemovedFile};
 
 pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
     reflink_file_to_path(&fs::File::open(from)?, to)
+}
+
+pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
+    let from = &fs::File::open(from)?;
+    let dest = AutoRemovedFile::create_new(from, to)?;
+
+    // Whatever the error is, a copy may still work: restricted systems such as
+    // containers and Android can return e.g. EPERM or EACCES for the ioctl.
+    let copied = match rustix::fs::ioctl_ficlone(&dest, from) {
+        Ok(()) => None,
+        // The data of `from` or `to` is damaged. A copy could hide that, see
+        // <https://bugs.gnu.org/60489>.
+        Err(err @ rustix::io::Errno::IO) => return Err(err.into()),
+        // E.g. a directory, or a device which could be read forever.
+        Err(err) if !crate::is_file(from) => return Err(err.into()),
+        Err(err) => {
+            log_fallback(&err.into());
+            Some(io::copy(&mut &*from, &mut dest.as_inner_file())?)
+        }
+    };
+
+    dest.persist()?;
+    Ok(copied)
 }
 
 pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {

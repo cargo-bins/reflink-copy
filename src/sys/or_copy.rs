@@ -55,7 +55,7 @@ pub fn reflink_file_to_path_or_copy(from: &File, to: &Path) -> io::Result<Reflin
         }
     }
 
-    fill(AutoRemovedFile::create_new(from, to)?, from)
+    fill(AutoRemovedFile::create_new(to)?, from)
 }
 
 #[cfg(all(feature = "cap-std", any(unix, windows)))]
@@ -72,7 +72,7 @@ pub fn reflink_file_to_dir_or_copy(
         }
     }
 
-    fill(AutoRemovedFile::create_new_in(from, dir, to)?, from)
+    fill(AutoRemovedFile::create_new_in(dir, to)?, from)
 }
 
 /// Fill the new file `dest` with the content of `from`, and keep it.
@@ -86,7 +86,7 @@ fn fill(dest: AutoRemovedFile<'_>, from: &File) -> io::Result<ReflinkOutcome> {
         }
     };
 
-    dest.persist()?;
+    dest.persist_with_same_permission_as(from)?;
     Ok(outcome)
 }
 

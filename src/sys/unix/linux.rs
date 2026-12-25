@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::{fs, io, path::Path};
 

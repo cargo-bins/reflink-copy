@@ -6,10 +6,10 @@
 //! - [`reflink`] and [`reflink_or_copy`] take paths, like [`std::fs::copy`]. The latter copies the
 //!   file if it cannot be reflinked.
 //! - [`reflink_file`], [`reflink_file_to_path`] and `reflink_file_to_dir` (feature `cap-std`) take
-//!   an opened source file.
+//!   an opened source file. [`reflink_file`] is not supported on macOS and the other Apple platforms.
 //! - [`ReflinkOp`] is one trait for all of the above, except [`reflink_or_copy`].
-//! - [`ReflinkBlockBuilder`] reflinks a part of a file.
-//! - [`check_reflink_support`] checks whether two paths can be reflinked.
+//! - [`ReflinkBlockBuilder`] reflinks a part of a file, on Linux and Windows only.
+//! - [`check_reflink_support`] checks whether two paths can be reflinked, on Windows only.
 //!
 //! At the moment Linux, Android, macOS, iOS, tvOS, watchOS and Windows are supported. On other
 //! platforms, reflinking fails with [`ErrorKind::Unsupported`].
@@ -49,8 +49,9 @@ use std::path::Path;
 /// ## Linux / Android
 ///
 /// Uses `ioctl_ficlone`. Supported file systems include btrfs, XFS (formatted with `reflink=1`, the
-/// default of `mkfs.xfs`), bcachefs, OCFS2 and OpenZFS (2.2 or later), as well as NFS (4.2 or
-/// later) and SMB if the server supports it.
+/// default of `mkfs.xfs`), bcachefs, OCFS2 and OpenZFS (2.3 or later, or 2.2 with
+/// `zfs_bclone_enabled=1`), as well as NFS (4.2 or later) and SMB (3.0 or later) if the server
+/// supports it.
 ///
 /// NOTE that it is not atomic: `to` is created first, then the content is cloned into it. If the
 /// clone fails, `to` is removed.

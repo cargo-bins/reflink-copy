@@ -3,7 +3,6 @@ use crate::ReflinkSupport;
 use std::num::NonZeroU64;
 
 use std::{
-    convert::TryInto,
     ffi::c_void,
     fs::File,
     io,
@@ -152,8 +151,10 @@ trait FileExt {
         &self,
         integrity_info: &mut FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
     ) -> io::Result<()>;
+    #[expect(dead_code)]
     fn is_block_cloning_supported(&self) -> io::Result<bool>;
 
+    #[expect(dead_code)]
     fn as_win32_handle(&self) -> HANDLE;
 }
 

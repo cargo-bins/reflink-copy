@@ -188,7 +188,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
 
     - name: Cross check
-      run: cargo check --target ${{ matrix.target }}
+      run: cargo clippy --no-deps --all-features --target ${{ matrix.target }} -- -D warnings
 
   check:
     strategy:
@@ -202,10 +202,8 @@ jobs:
 
     - uses: Swatinem/rust-cache@v2
 
-    # TODO: Drop `-A dead_code` once `is_block_cloning_supported` in
-    # src/sys/windows_impl.rs is used.
     - name: Clippy
-      run: cargo clippy --no-deps --all-features --all-targets -- -D warnings ${{ runner.os == 'Windows' && '-A dead_code' || '' }}
+      run: cargo clippy --no-deps --all-features --all-targets -- -D warnings
 
     - name: Format
       run: cargo fmt --all --check

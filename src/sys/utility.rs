@@ -66,8 +66,10 @@ impl<'a> AutoRemovedFile<'a> {
 
     /// Keep the file, giving it the same permissions as `file`.
     pub fn persist_with_same_permission_as(mut self, file: &File) -> io::Result<()> {
-        let permissions = file.metadata()?.permissions();
-        self.inner.take().unwrap().set_permissions(permissions)
+        self.as_inner_file()
+            .set_permissions(file.metadata()?.permissions())?;
+        self.inner = None;
+        Ok(())
     }
 
     /// Keep the file, replacing it with a copy of the source, whose path is `from`.

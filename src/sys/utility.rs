@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
-    fs::{File, copy, remove_file},
+    fs::{File, Metadata, copy, remove_file},
     io,
     path::Path,
 };
@@ -64,10 +64,10 @@ impl<'a> AutoRemovedFile<'a> {
         self.as_inner_file().as_raw_fd()
     }
 
-    /// Keep the file, giving it the same permissions as `file`.
-    pub fn persist_with_same_permission_as(mut self, file: &File) -> io::Result<()> {
+    /// Keep the file, giving it the same permissions as the file with `metadata`.
+    pub fn persist_with_same_permission_as(mut self, metadata: &Metadata) -> io::Result<()> {
         self.as_inner_file()
-            .set_permissions(file.metadata()?.permissions())?;
+            .set_permissions(metadata.permissions())?;
         self.inner = None;
         Ok(())
     }
@@ -132,6 +132,8 @@ impl AutoRemovedFile<'_> {
 
 /// [`copy`] into a new file: fails if `to` exists.
 pub(super) fn copy_to_new(from: &Path, to: &Path) -> io::Result<u64> {
+    // Fail before creating `to` if `from` doesn't exist: both may be the same path.
+    File::open(from)?;
     AutoRemovedFile::create_new(to)?.persist_copy_of(from)
 }
 

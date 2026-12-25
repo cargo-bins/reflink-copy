@@ -158,6 +158,16 @@ fn reflink_or_copy_ok() {
 }
 
 #[test]
+fn reflink_or_copy_missing_src_is_not_created() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("missing.txt");
+
+    let err = reflink_or_copy(&path, &path).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(!path.exists());
+}
+
+#[test]
 fn reflink_or_copy_existing_dest() {
     let tmpdir = tempdir().unwrap();
     let input = tmpdir.path().join("in.txt");

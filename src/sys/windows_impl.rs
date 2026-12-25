@@ -54,11 +54,12 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
 
 pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
     let from_file = File::open(from)?;
+    let metadata = from_file.metadata()?;
     let dest = AutoRemovedFile::create_new(to)?;
 
-    match reflink_file(&from_file, dest.as_inner_file()) {
+    match reflink_file_with_metadata(&from_file, &metadata, dest.as_inner_file()) {
         Ok(()) => dest
-            .persist_with_same_permission_as(&from_file)
+            .persist_with_same_permission_as(&metadata)
             .map(|()| None),
         Err(err) => {
             log_fallback(&err);
@@ -68,18 +69,20 @@ pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
 }
 
 pub fn reflink_file_to_path(from: &File, to: &Path) -> io::Result<()> {
+    let metadata = from.metadata()?;
     let dest = AutoRemovedFile::create_new(to)?;
-    reflink_file(from, dest.as_inner_file())?;
+    reflink_file_with_metadata(from, &metadata, dest.as_inner_file())?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&metadata)
 }
 
 #[cfg(feature = "cap-std")]
 pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
+    let metadata = from.metadata()?;
     let dest = AutoRemovedFile::create_new_in(dir, to)?;
-    reflink_file(from, dest.as_inner_file())?;
+    reflink_file_with_metadata(from, &metadata, dest.as_inner_file())?;
 
-    dest.persist_with_same_permission_as(from)
+    dest.persist_with_same_permission_as(&metadata)
 }
 
 /// Reflink the whole content of `src` into `dest`.
@@ -88,11 +91,16 @@ pub fn reflink_file_to_dir(from: &File, dir: &cap_std::fs::Dir, to: &Path) -> io
 /// length of `src`. It must also be opened for reading if its integrity
 /// setting differs from that of `src`.
 pub fn reflink_file(src: &File, dest: &File) -> io::Result<()> {
+    reflink_file_with_metadata(src, &src.metadata()?, dest)
+}
+
+/// [`reflink_file`] for callers which already have the metadata of `src`.
+fn reflink_file_with_metadata(src: &File, src_metadata: &Metadata, dest: &File) -> io::Result<()> {
     // `dest` is not touched if this fails.
     check_volumes(src, dest)?;
     let dest_is_sparse = dest.metadata().is_ok_and(|m| is_sparse(&m));
 
-    clone_file(src, dest).inspect_err(|_| {
+    clone_file(src, src_metadata, dest).inspect_err(|_| {
         // Best effort: don't leave `dest` sparse if it was not.
         if !dest_is_sparse {
             let _ = dest.unset_sparse();
@@ -139,11 +147,10 @@ fn volume_information(file: &File) -> io::Result<(u32, u32)> {
     Ok((serial, flags))
 }
 
-fn clone_file(src: &File, dest: &File) -> io::Result<()> {
+fn clone_file(src: &File, src_metadata: &Metadata, dest: &File) -> io::Result<()> {
     // Inspired by https://github.com/0xbadfca11/reflink/blob/master/reflink.cpp
-    let src_metadata = src.metadata()?;
     let src_file_size = src_metadata.file_size();
-    let src_is_sparse = is_sparse(&src_metadata);
+    let src_is_sparse = is_sparse(src_metadata);
 
     // Set the destination to be sparse while we clone.
     // Important to avoid allocating zero-backed real storage when cloning

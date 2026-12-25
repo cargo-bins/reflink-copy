@@ -12,6 +12,22 @@ use std::os::unix::{
     io::{AsFd, AsRawFd, BorrowedFd, RawFd},
 };
 
+/// How to open a newly created file, for the `OpenOptions` of both `std` and `cap_std`.
+macro_rules! create_new_options {
+    ($options:expr, $permissions:expr) => {{
+        let mut options = $options;
+        options
+            // Windows denies `FSCTL_SET_INTEGRITY_INFORMATION` on a handle that cannot read.
+            .read(cfg!(windows))
+            .write(true)
+            // pass O_EXCL to mimic macos behaviour
+            .create_new(true);
+        #[cfg(unix)]
+        options.mode(create_mode($permissions));
+        options
+    }};
+}
+
 /// A newly created copy of a file, removed on drop unless
 /// [`AutoRemovedFile::persist`] is called.
 #[derive(Debug)]
@@ -30,12 +46,7 @@ impl<'a> AutoRemovedFile<'a> {
     /// Creates the file at `path`, to be filled with the content of `from`.
     pub fn create_new(from: &File, path: &'a Path) -> io::Result<Self> {
         let permissions = from.metadata()?.permissions();
-
-        let mut options = File::options();
-        // pass O_EXCL to mimic macos behaviour
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(create_mode(&permissions));
+        let options = create_new_options!(File::options(), &permissions);
 
         Ok(Self {
             inner: Some(options.open(path)?),
@@ -57,12 +68,7 @@ impl<'a> AutoRemovedFile<'a> {
         use cap_std::fs::OpenOptionsExt;
 
         let permissions = from.metadata()?.permissions();
-
-        let mut options = cap_std::fs::OpenOptions::new();
-        // pass O_EXCL to mimic macos behaviour
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(create_mode(&permissions));
+        let options = create_new_options!(cap_std::fs::OpenOptions::new(), &permissions);
 
         Ok(Self {
             inner: Some(dir.open_with(path, &options)?.into_std()),

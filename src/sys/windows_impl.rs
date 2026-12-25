@@ -732,7 +732,10 @@ mod test {
         check(&dest)?;
 
         let dest = folder.join("reflink_or_copy");
-        assert_eq!(crate::reflink_or_copy(&src_path, &dest)?, None);
+        assert_eq!(
+            crate::reflink_or_copy(&src_path, &dest)?,
+            ReflinkOutcome::Reflinked
+        );
         check(&dest)?;
 
         #[cfg(feature = "cap-std")]

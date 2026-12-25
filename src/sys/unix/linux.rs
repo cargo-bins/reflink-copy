@@ -51,7 +51,8 @@ pub fn reflink(from: &Path, to: &Path) -> io::Result<()> {
 
 pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
     let from = &fs::File::open(from)?;
-    let dest = AutoRemovedFile::create_new(from, to)?;
+    // pass O_EXCL to mimic macos behaviour
+    let dest = AutoRemovedFile::create_new(to)?;
 
     // Whatever the error is, a copy may still work: restricted systems such as
     // containers and Android can return e.g. EPERM or EACCES for the ioctl.
@@ -68,23 +69,25 @@ pub fn reflink_or_copy(from: &Path, to: &Path) -> io::Result<Option<u64>> {
         }
     };
 
-    dest.persist()?;
+    dest.persist_with_same_permission_as(from)?;
     Ok(copied)
 }
 
 pub fn reflink_file_to_path(from: &fs::File, to: &Path) -> io::Result<()> {
-    let dest = AutoRemovedFile::create_new(from, to)?;
+    // pass O_EXCL to mimic macos behaviour
+    let dest = AutoRemovedFile::create_new(to)?;
     ffi::ficlone(&dest, from)?;
 
-    dest.persist()
+    dest.persist_with_same_permission_as(from)
 }
 
 #[cfg(feature = "cap-std")]
 pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -> io::Result<()> {
-    let dest = AutoRemovedFile::create_new_in(from, dir, to)?;
+    // pass O_EXCL to mimic macos behaviour
+    let dest = AutoRemovedFile::create_new_in(dir, to)?;
     ffi::ficlone(&dest, from)?;
 
-    dest.persist()
+    dest.persist_with_same_permission_as(from)
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {

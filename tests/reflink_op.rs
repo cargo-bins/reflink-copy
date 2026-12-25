@@ -146,7 +146,7 @@ fn file_to_itself() {
     let src = File::open(&path).unwrap();
     for dest in [&path, &link] {
         let dest = File::options().write(true).open(dest).unwrap();
-        // Fails, since the ranges overlap.
+        // Fails everywhere: where files can be cloned, because the ranges overlap.
         println!("{:?}", src.reflink(&dest));
         assert_eq!(fs::read(&path).unwrap(), data());
     }

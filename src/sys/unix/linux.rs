@@ -24,6 +24,7 @@ pub fn reflink_file_to_dir(from: &fs::File, dir: &cap_std::fs::Dir, to: &Path) -
 }
 
 pub fn reflink_file(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    // `to` first: if both are the same file and it grows meanwhile, it is not cut.
     let to_len = to.metadata()?.len();
     let from_len = from.metadata()?.len();
 
